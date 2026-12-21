@@ -42,21 +42,6 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	}
 	epoch := tc.mcpEpoch
 	b.mu.Unlock()
-	// The request's block rules are part of the proxy policy, as for Exec: a
-	// call without them would replace the task's proxy by one with no rule.
-	// Capture is the task's recording state: an MCP call that is the task's
-	// first request carries it, so the proxy is chained before the container
-	// makes its first request. A call without it leaves the state alone.
-	var capture *captureRequest
-	if req.Capture != nil {
-		capture = &captureRequest{on: true, token: req.Capture.Token, caPEM: req.Capture.CACertPEM}
-	}
-	if _, err := b.ensureTaskStateCapture(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capture); err != nil {
-		return out, err
-	}
-	// The rules are the proxy's; the bridge in the MCP container has no use
-	// for them.
-	req.DenyRules = nil
 	tc.cleanupMu.Lock()
 	if tc.mcps == nil {
 		tc.mcps = make(map[string]*mcpContainer)
@@ -76,6 +61,23 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 		return out, ctx.Err()
 	}
 	defer func() { <-m.gate }()
+	// The request's block rules are part of the proxy policy, as for Exec: a
+	// call without them would replace the task's proxy by one with no rule.
+	// Capture is the task's recording state: an MCP call that is the task's
+	// first request carries it, so the proxy is chained before the container
+	// makes its first request. A call without it leaves the state alone. Both
+	// apply under the session gate, so a queued call that then times out cannot
+	// change the proxy the active call is using.
+	var capture *captureRequest
+	if req.Capture != nil {
+		capture = &captureRequest{on: true, token: req.Capture.Token, caPEM: req.Capture.CACertPEM}
+	}
+	if _, err := b.ensureTaskStateCapture(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, capture); err != nil {
+		return out, err
+	}
+	// The rules are the proxy's; the bridge in the MCP container has no use
+	// for them.
+	req.DenyRules = nil
 	id, err := b.ensureMCP(ctx, tc, req.Server, m, profile, epoch)
 	if err != nil {
 		return out, err

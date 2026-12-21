@@ -1381,13 +1381,17 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	proxyName := ProxyName(taskID)
 	workerName := "artex-worker-" + taskID
 	if capture != nil {
-		tc.capture = capture.on && b.cfg.CaptureUpstream != ""
-		tc.captureToken = capture.token
-		if tc.capture && capture.caPEM != "" {
+		chained := capture.on && b.cfg.CaptureUpstream != ""
+		// The CA is written before the state is committed: a failed write leaves
+		// the task as it was, instead of a chain that would start with a CA file
+		// that was never written.
+		if chained && capture.caPEM != "" {
 			if err := b.writeCaptureCA(taskID, capture.caPEM); err != nil {
 				return nil, fmt.Errorf("write capture CA: %w", err)
 			}
 		}
+		tc.capture = chained
+		tc.captureToken = capture.token
 	}
 	// Capture off keeps the fingerprint of before, so the proxy of a task
 	// that never turns capture on is not recreated. A new capture token (the
