@@ -449,25 +449,38 @@ var (
 	rePlaceholderSecret = regexp.MustCompile(`(?i)^(?:\$\{.*\}|<[^>]+>|\[REDACTED\]|changeme|example|placeholder|dummy|sample|test[_-]?(?:key|secret|pass|token)?|your[_-].*|xxx+|000+|12345678|password|secret|localhost)$`)
 )
 
+// fileSource is one source file as the extractors read it: the raw physical
+// lines for snippets, and the comment-stripped lines the matchers run over.
+type fileSource struct {
+	lang    string
+	relPath string
+	lines   []string
+	code    []string
+	comment []bool
+}
+
 func scanSourceFile(lang, relPath, content string, maxSnippetRunes int) ([]SourceRoute, []SourceSink) {
 	lines := strings.Split(content, "\n")
 	var routes []SourceRoute
 	var sinks []SourceSink
 
+	code, commentOnly := codeLines(lang, lines)
+	fs := &fileSource{lang: lang, relPath: relPath, lines: lines, code: code, comment: commentOnly}
+
 	switch lang {
 	case "go":
-		routes = extractGoRoutes(relPath, lines)
+		routes = extractGoRoutes(fs)
 	case "python":
-		routes = extractPythonRoutes(relPath, lines)
+		routes = extractPythonRoutes(fs)
 	case "javascript", "typescript":
-		routes = extractJSRoutes(relPath, lines)
+		routes = extractJSRoutes(fs)
 	case "java":
-		routes = extractJavaRoutes(relPath, lines)
+		routes = extractJavaRoutes(fs)
 	case "php":
-		routes = extractPHPRoutes(relPath, lines)
+		routes = extractPHPRoutes(fs)
 	}
 
-	sinks = extractSinks(lang, relPath, lines, maxSnippetRunes)
+	sinks = extractSinks(fs, maxSnippetRunes)
 
 	// Attach file-level sink hints and path-derived risk hints onto routes.
 	fileSinkHints := make([]string, 0, len(sinks))
@@ -614,14 +627,15 @@ func deriveRouteRiskHints(r SourceRoute, fileSinkKinds []string) []string {
 	return dedupeSortedStrings(hints, true)
 }
 
-func extractGoRoutes(relPath string, lines []string) []SourceRoute {
+func extractGoRoutes(fs *fileSource) []SourceRoute {
 	var routes []SourceRoute
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "//") {
+	relPath := fs.relPath
+	for i := 0; i < len(fs.code); i++ {
+		if fs.comment[i] {
 			continue
 		}
-		if m := reGoHandle.FindStringSubmatch(line); m != nil {
+		stmt, _ := statementAt(fs.code, fs.comment, i)
+		if m := reGoHandle.FindStringSubmatch(stmt); m != nil {
 			method := "ANY"
 			rpath := m[1]
 			if mp := reGoMethodPath.FindStringSubmatch(strings.TrimSpace(rpath)); mp != nil {
@@ -636,11 +650,12 @@ func extractGoRoutes(relPath string, lines []string) []SourceRoute {
 				File:     relPath,
 				Line:     i + 1,
 				Handler:  handler,
-				AuthHint: classifyAuthHint(rpath, line),
+				AuthHint: classifyAuthHint(rpath, stmt),
 			})
+
 			continue
 		}
-		if m := reGoRouterVerb.FindStringSubmatch(line); m != nil {
+		if m := reGoRouterVerb.FindStringSubmatch(stmt); m != nil {
 			rpath := normalizeRoutePath(m[2])
 			handler := extractLastHandlerArg(m[3])
 			routes = append(routes, SourceRoute{
@@ -649,8 +664,9 @@ func extractGoRoutes(relPath string, lines []string) []SourceRoute {
 				File:     relPath,
 				Line:     i + 1,
 				Handler:  handler,
-				AuthHint: classifyAuthHint(rpath, line),
+				AuthHint: classifyAuthHint(rpath, stmt),
 			})
+
 		}
 	}
 	return routes
@@ -664,28 +680,45 @@ func extractLastHandlerArg(args string) string {
 	parts := strings.Split(args, ",")
 	last := strings.TrimSpace(parts[len(parts)-1])
 	last = strings.TrimRight(last, "); ")
+	// A framework that takes the handler as a pair (Laravel's
+	// [Controller::class, 'show'], Django-style tuples) puts the action in the
+	// last element, so the name to report is that element and not the bracket
+	// text around it.
+	if strings.HasPrefix(last, "[") || strings.HasPrefix(last, "(") {
+		inner := strings.TrimSpace(strings.TrimRight(strings.TrimLeft(last, "[("), "])"))
+		if inner != "" && !strings.Contains(inner, "func") {
+			return extractLastHandlerArg(inner)
+		}
+	}
+	// The same pair, when the closing bracket of the array is the last thing
+	// the argument list captured.
+	if strings.HasSuffix(last, "]") {
+		last = strings.TrimSpace(strings.TrimSuffix(last, "]"))
+	}
+	last = strings.Trim(last, `"'`)
 	if strings.HasPrefix(last, "func(") || strings.HasPrefix(last, "async ") || strings.HasPrefix(last, "(") {
 		return "inline"
 	}
 	return last
 }
 
-func extractPythonRoutes(relPath string, lines []string) []SourceRoute {
+func extractPythonRoutes(fs *fileSource) []SourceRoute {
 	var routes []SourceRoute
-	findHandler := func(idx int) string {
-		for j := idx + 1; j < len(lines) && j <= idx+6; j++ {
-			if m := rePyDef.FindStringSubmatch(lines[j]); m != nil {
+	relPath := fs.relPath
+	findHandler := func(from int) string {
+		for j := from + 1; j < len(fs.code) && j <= from+6; j++ {
+			if m := rePyDef.FindStringSubmatch(fs.code[j]); m != nil {
 				return m[1]
 			}
 		}
 		return ""
 	}
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
+	for i := 0; i < len(fs.code); i++ {
+		if fs.comment[i] {
 			continue
 		}
-		if m := rePyRouteDec.FindStringSubmatch(line); m != nil {
+		stmt, end := statementAt(fs.code, fs.comment, i)
+		if m := rePyRouteDec.FindStringSubmatch(stmt); m != nil {
 			rpath := normalizeRoutePath(m[1])
 			methods := []string{"GET"}
 			if mm := rePyMethods.FindStringSubmatch(m[2]); mm != nil {
@@ -700,8 +733,8 @@ func extractPythonRoutes(relPath string, lines []string) []SourceRoute {
 					methods = parsed
 				}
 			}
-			handler := findHandler(i)
-			ctx := pythonRouteAuthContext(lines, i)
+			handler := findHandler(end)
+			ctx := pythonRouteAuthContext(fs.code, i)
 			authHint := classifyAuthHint(rpath, ctx)
 			for _, meth := range methods {
 				routes = append(routes, SourceRoute{
@@ -713,12 +746,13 @@ func extractPythonRoutes(relPath string, lines []string) []SourceRoute {
 					AuthHint: authHint,
 				})
 			}
+
 			continue
 		}
-		if m := rePyVerbDec.FindStringSubmatch(line); m != nil {
+		if m := rePyVerbDec.FindStringSubmatch(stmt); m != nil {
 			rpath := normalizeRoutePath(m[2])
-			handler := findHandler(i)
-			ctx := pythonRouteAuthContext(lines, i)
+			handler := findHandler(end)
+			ctx := pythonRouteAuthContext(fs.code, i)
 			routes = append(routes, SourceRoute{
 				Method:   normalizeHTTPMethod(m[1]),
 				Path:     rpath,
@@ -727,9 +761,10 @@ func extractPythonRoutes(relPath string, lines []string) []SourceRoute {
 				Handler:  handler,
 				AuthHint: classifyAuthHint(rpath, ctx),
 			})
+
 			continue
 		}
-		if m := rePyDjangoURL.FindStringSubmatch(line); m != nil {
+		if m := rePyDjangoURL.FindStringSubmatch(stmt); m != nil {
 			rpath := strings.TrimPrefix(m[1], "^")
 			rpath = strings.TrimSuffix(rpath, "$")
 			rpath = reDjangoNamedGrp.ReplaceAllString(rpath, "{$1}")
@@ -740,8 +775,9 @@ func extractPythonRoutes(relPath string, lines []string) []SourceRoute {
 				File:     relPath,
 				Line:     i + 1,
 				Handler:  strings.TrimSpace(m[2]),
-				AuthHint: classifyAuthHint(rpath, line),
+				AuthHint: classifyAuthHint(rpath, stmt),
 			})
+
 		}
 	}
 	return routes
@@ -869,8 +905,10 @@ func jsBlockSlice(lines []string, startIdx, endLimit int) string {
 	return filterNonImportJSLines(block)
 }
 
-func extractJSRoutes(relPath string, lines []string) []SourceRoute {
+func extractJSRoutes(fs *fileSource) []SourceRoute {
 	var routes []SourceRoute
+	relPath := fs.relPath
+	lines := fs.code
 
 	if rpath, isAppRouter, ok := nextJSRoutePath(relPath); ok {
 		if isAppRouter {
@@ -960,12 +998,12 @@ func extractJSRoutes(relPath string, lines []string) []SourceRoute {
 		}
 	}
 
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "//") {
+	for i := 0; i < len(fs.code); i++ {
+		if fs.comment[i] {
 			continue
 		}
-		if m := reJSRoute.FindStringSubmatch(line); m != nil {
+		stmt, _ := statementAt(fs.code, fs.comment, i)
+		if m := reJSRoute.FindStringSubmatch(stmt); m != nil {
 			rpath := normalizeRoutePath(m[2])
 			handler := extractLastHandlerArg(m[3])
 			routes = append(routes, SourceRoute{
@@ -974,8 +1012,9 @@ func extractJSRoutes(relPath string, lines []string) []SourceRoute {
 				File:     relPath,
 				Line:     i + 1,
 				Handler:  handler,
-				AuthHint: classifyAuthHint(rpath, line),
+				AuthHint: classifyAuthHint(rpath, stmt),
 			})
+
 		}
 	}
 	return routes
@@ -992,8 +1031,10 @@ func javaAnnotationTargetsClass(lines []string, idx int) bool {
 	return false
 }
 
-func extractJavaRoutes(relPath string, lines []string) []SourceRoute {
+func extractJavaRoutes(fs *fileSource) []SourceRoute {
 	var routes []SourceRoute
+	relPath := fs.relPath
+	lines := fs.code
 	type javaClassScope struct {
 		startDepth int
 		prefix     string
@@ -1030,12 +1071,16 @@ func extractJavaRoutes(relPath string, lines []string) []SourceRoute {
 		return classStack[len(classStack)-1].prefix
 	}
 
-	for i, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		if fs.comment[i] {
+			continue
+		}
+		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 		opens, closes := braceDeltaOutsideStrings(line)
 		depthBefore := braceDepth
 
-		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "*") {
+		if strings.HasPrefix(trimmed, "*") {
 			continue
 		}
 
@@ -1067,7 +1112,7 @@ func extractJavaRoutes(relPath string, lines []string) []SourceRoute {
 			awaitingClassBrace = false
 		}
 
-		if m := reJavaMapping.FindStringSubmatch(line); m != nil {
+		if m := reJavaMapping.FindStringSubmatch(annotationText(fs, i)); m != nil {
 			ann := m[1]
 			args := m[2]
 			subPath := parseSpringPath(args)
@@ -1124,16 +1169,17 @@ func extractJavaRoutes(relPath string, lines []string) []SourceRoute {
 	return routes
 }
 
-func extractPHPRoutes(relPath string, lines []string) []SourceRoute {
+func extractPHPRoutes(fs *fileSource) []SourceRoute {
 	var routes []SourceRoute
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
+	relPath := fs.relPath
+	for i := 0; i < len(fs.code); i++ {
+		if fs.comment[i] {
 			continue
 		}
-		if m := rePHPRoute.FindStringSubmatch(line); m != nil {
+		stmt, _ := statementAt(fs.code, fs.comment, i)
+		if m := rePHPRoute.FindStringSubmatch(stmt); m != nil {
 			rpath := normalizeRoutePath(m[2])
-			ctx := phpRouteAuthContext(lines, i)
+			ctx := phpRouteAuthContext(fs.code, i)
 			routes = append(routes, SourceRoute{
 				Method:   normalizeHTTPMethod(m[1]),
 				Path:     rpath,
@@ -1142,9 +1188,22 @@ func extractPHPRoutes(relPath string, lines []string) []SourceRoute {
 				Handler:  extractLastHandlerArg(m[3]),
 				AuthHint: classifyAuthHint(rpath, ctx),
 			})
+
 		}
 	}
 	return routes
+}
+
+// annotationText returns the text a Spring annotation should be read from. An
+// annotation whose arguments are wrapped over several lines is joined first,
+// so the mapping path and its RequestMethod are still found.
+func annotationText(fs *fileSource, i int) string {
+	line := strings.TrimSpace(fs.code[i])
+	if parenDeltaOutsideStrings(line) <= 0 {
+		return line
+	}
+	joined, _ := joinStatement(fs.code, fs.comment, i)
+	return joined
 }
 
 func isCommentLine(lang, trimmed string) bool {
@@ -1161,8 +1220,10 @@ func isCommentLine(lang, trimmed string) bool {
 	}
 }
 
-func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []SourceSink {
+func extractSinks(fs *fileSource, maxSnippetRunes int) []SourceSink {
 	var sinks []SourceSink
+	lang := fs.lang
+	relPath := fs.relPath
 	add := func(kind string, lineNum int, symbol, rawLine string) {
 		sinks = append(sinks, SourceSink{
 			Kind:    kind,
@@ -1173,7 +1234,12 @@ func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []S
 		})
 	}
 
-	for i, line := range lines {
+	for i := 0; i < len(fs.code); i++ {
+		if fs.comment[i] {
+			continue
+		}
+		line := fs.code[i]
+		rawLine := fs.lines[i]
 		trimmed := strings.TrimSpace(line)
 		if isCommentLine(lang, trimmed) {
 			continue
@@ -1185,23 +1251,23 @@ func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []S
 			switch lang {
 			case "go":
 				if reSQLDynGo.MatchString(line) {
-					add(SinkSQLi, ln, "sql_format_or_concat", line)
+					add(SinkSQLi, ln, "sql_format_or_concat", rawLine)
 				}
 			case "python":
 				if reSQLDynPy.MatchString(line) {
-					add(SinkSQLi, ln, "cursor.execute", line)
+					add(SinkSQLi, ln, "cursor.execute", rawLine)
 				}
 			case "javascript", "typescript":
 				if reSQLDynJS.MatchString(line) {
-					add(SinkSQLi, ln, "sql_query", line)
+					add(SinkSQLi, ln, "sql_query", rawLine)
 				}
 			case "java":
 				if reSQLDynJava.MatchString(line) {
-					add(SinkSQLi, ln, "jdbc_statement", line)
+					add(SinkSQLi, ln, "jdbc_statement", rawLine)
 				}
 			case "php":
 				if reSQLDynPHP.MatchString(line) {
-					add(SinkSQLi, ln, "sql_query", line)
+					add(SinkSQLi, ln, "sql_query", rawLine)
 				}
 			}
 		}
@@ -1210,25 +1276,25 @@ func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []S
 		switch lang {
 		case "go":
 			if reRCEGo.MatchString(line) {
-				add(SinkRCE, ln, "exec.Command", line)
+				add(SinkRCE, ln, "exec.Command", rawLine)
 			}
 		case "python":
 			if reRCEPy.MatchString(line) && !strings.Contains(line, ".exec(") {
-				add(SinkRCE, ln, "os_exec", line)
+				add(SinkRCE, ln, "os_exec", rawLine)
 			}
 		case "javascript", "typescript":
 			if reRCEJS.MatchString(line) && !strings.Contains(line, "RegExp") && !strings.Contains(line, "regex") && !strings.Contains(line, ".exec(") {
-				add(SinkRCE, ln, "child_process_exec", line)
+				add(SinkRCE, ln, "child_process_exec", rawLine)
 			} else if strings.Contains(line, "child_process.exec(") || strings.Contains(line, "child_process.execSync(") {
-				add(SinkRCE, ln, "child_process.exec", line)
+				add(SinkRCE, ln, "child_process.exec", rawLine)
 			}
 		case "java":
 			if reRCEJava.MatchString(line) {
-				add(SinkRCE, ln, "Runtime.exec", line)
+				add(SinkRCE, ln, "Runtime.exec", rawLine)
 			}
 		case "php":
 			if reRCEPHP.MatchString(line) {
-				add(SinkRCE, ln, "php_exec", line)
+				add(SinkRCE, ln, "php_exec", rawLine)
 			}
 		}
 
@@ -1237,20 +1303,20 @@ func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []S
 		case "python":
 			if reDeserPy.MatchString(line) {
 				if !strings.Contains(line, "yaml.load(") || (!strings.Contains(line, "SafeLoader") && !strings.Contains(line, "CSafeLoader") && !strings.Contains(line, "BaseLoader")) {
-					add(SinkDeserialization, ln, "unsafe_deserialize", line)
+					add(SinkDeserialization, ln, "unsafe_deserialize", rawLine)
 				}
 			}
 		case "java":
 			if reDeserJava.MatchString(line) {
-				add(SinkDeserialization, ln, "ObjectInputStream", line)
+				add(SinkDeserialization, ln, "ObjectInputStream", rawLine)
 			}
 		case "php":
 			if reDeserPHP.MatchString(line) {
-				add(SinkDeserialization, ln, "unserialize", line)
+				add(SinkDeserialization, ln, "unserialize", rawLine)
 			}
 		case "javascript", "typescript":
 			if reDeserJS.MatchString(line) {
-				add(SinkDeserialization, ln, "node_unserialize", line)
+				add(SinkDeserialization, ln, "node_unserialize", rawLine)
 			}
 		}
 
@@ -1258,23 +1324,23 @@ func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []S
 		switch lang {
 		case "go":
 			if reSSRFGo.MatchString(line) {
-				add(SinkSSRF, ln, "http_client", line)
+				add(SinkSSRF, ln, "http_client", rawLine)
 			}
 		case "python":
 			if reSSRFPy.MatchString(line) {
-				add(SinkSSRF, ln, "http_request", line)
+				add(SinkSSRF, ln, "http_request", rawLine)
 			}
 		case "javascript", "typescript":
 			if reSSRFJS.MatchString(line) {
-				add(SinkSSRF, ln, "fetch_or_axios", line)
+				add(SinkSSRF, ln, "fetch_or_axios", rawLine)
 			}
 		case "java":
 			if reSSRFJava.MatchString(line) {
-				add(SinkSSRF, ln, "url_fetch", line)
+				add(SinkSSRF, ln, "url_fetch", rawLine)
 			}
 		case "php":
 			if reSSRFPHP.MatchString(line) {
-				add(SinkSSRF, ln, "php_url_fetch", line)
+				add(SinkSSRF, ln, "php_url_fetch", rawLine)
 			}
 		}
 
@@ -1282,19 +1348,19 @@ func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []S
 		switch lang {
 		case "python":
 			if reSSTIPy.MatchString(line) {
-				add(SinkSSTI, ln, "template_render", line)
+				add(SinkSSTI, ln, "template_render", rawLine)
 			}
 		case "javascript", "typescript":
 			if reSSTIJS.MatchString(line) {
-				add(SinkSSTI, ln, "template_render", line)
+				add(SinkSSTI, ln, "template_render", rawLine)
 			}
 		case "java":
 			if reSSTIJava.MatchString(line) {
-				add(SinkSSTI, ln, "Velocity.evaluate", line)
+				add(SinkSSTI, ln, "Velocity.evaluate", rawLine)
 			}
 		case "php":
 			if reSSTIPHP.MatchString(line) {
-				add(SinkSSTI, ln, "createTemplate", line)
+				add(SinkSSTI, ln, "createTemplate", rawLine)
 			}
 		}
 
@@ -1302,39 +1368,39 @@ func extractSinks(lang, relPath string, lines []string, maxSnippetRunes int) []S
 		switch lang {
 		case "go":
 			if rePathGo.MatchString(line) {
-				add(SinkPathTraversal, ln, "file_read_join", line)
+				add(SinkPathTraversal, ln, "file_read_join", rawLine)
 			}
 		case "python":
 			if rePathPy.MatchString(line) {
-				add(SinkPathTraversal, ln, "send_file_or_open", line)
+				add(SinkPathTraversal, ln, "send_file_or_open", rawLine)
 			}
 		case "javascript", "typescript":
 			if rePathJS.MatchString(line) {
-				add(SinkPathTraversal, ln, "fs_read_or_sendFile", line)
+				add(SinkPathTraversal, ln, "fs_read_or_sendFile", rawLine)
 			}
 		case "java":
 			if rePathJava.MatchString(line) {
-				add(SinkPathTraversal, ln, "file_path_concat", line)
+				add(SinkPathTraversal, ln, "file_path_concat", rawLine)
 			}
 		case "php":
 			if rePathPHP.MatchString(line) {
-				add(SinkPathTraversal, ln, "php_file_access", line)
+				add(SinkPathTraversal, ln, "php_file_access", rawLine)
 			}
 		}
 
 		// 7. Open redirect sinks.
 		if reRedirect.MatchString(line) {
-			add(SinkOpenRedirect, ln, "redirect", line)
+			add(SinkOpenRedirect, ln, "redirect", rawLine)
 		}
 
 		// 8. XSS sinks.
 		if reXSS.MatchString(line) {
-			add(SinkXSS, ln, "raw_html_sink", line)
+			add(SinkXSS, ln, "raw_html_sink", rawLine)
 		}
 
 		// 9. Hardcoded secrets (snippet is ALWAYS redacted by BoundSnippet -> RedactSecrets).
 		if sym, ok := detectHardcodedSecret(line); ok {
-			add(SinkHardcodedSecret, ln, sym, line)
+			add(SinkHardcodedSecret, ln, sym, rawLine)
 		}
 	}
 
