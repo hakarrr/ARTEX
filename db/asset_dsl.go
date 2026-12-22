@@ -107,12 +107,17 @@ func tokenize(s string) ([]tok, error) {
 			tokens = append(tokens, tok{kind: tkRP})
 			i++
 		default:
-			if expr, end, ok := tryParseFieldExpr(s, i); ok {
+			if expr, end, ok, err := tryParseFieldExpr(s, i); err != nil {
+				return nil, err
+			} else if ok {
 				tokens = append(tokens, tok{kind: tkField, expr: &expr})
 				i = end
 				continue
 			}
-			word, end := readToken(s, i)
+			word, end, ok := readToken(s, i)
+			if !ok {
+				return nil, fmt.Errorf("DSL syntax error: unterminated quoted value")
+			}
 			if word == "" {
 				i++
 				continue
@@ -267,6 +272,11 @@ var fullTextCols = []string{
 	"icp", "service_name", "app_name", "app_description",
 }
 
+// likeEscapeClause goes with every ILIKE this file builds. likeContains escapes
+// the metacharacters in the value, and this tells Postgres that the backslash it
+// inserts is the escape character rather than part of the text.
+const likeEscapeClause = ` ESCAPE '\'`
+
 type whereBuilder struct {
 	args []any
 	base int // placeholders are numbered base+1, base+2, …; 0 = the usual $1, $2, …
@@ -314,14 +324,14 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 
 	// bare-text: OR across all text fields + arrays
 	if f == "" {
-		p := b.next("%" + e.Value + "%")
+		p := b.next(likeContains(e.Value))
 		var parts []string
 		for _, col := range fullTextCols {
-			parts = append(parts, col+" ILIKE "+p)
+			parts = append(parts, col+" ILIKE "+p+likeEscapeClause)
 		}
 		parts = append(parts,
-			"EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE "+p+")",
-			"EXISTS (SELECT 1 FROM unnest(bound_domains) t(v) WHERE v ILIKE "+p+")",
+			"EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE "+p+likeEscapeClause+")",
+			"EXISTS (SELECT 1 FROM unnest(bound_domains) t(v) WHERE v ILIKE "+p+likeEscapeClause+")",
 		)
 		return "(" + strings.Join(parts, " OR ") + ")", nil
 	}
@@ -385,11 +395,11 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "==":
 			return b.next(e.Value) + " = ANY(" + col + ")", nil
 		case "!=":
-			p := b.next("%" + e.Value + "%")
-			return "NOT EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
+			p := b.next(likeContains(e.Value))
+			return "NOT EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + likeEscapeClause + ")", nil
 		case "=":
-			p := b.next("%" + e.Value + "%")
-			return "EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
+			p := b.next(likeContains(e.Value))
+			return "EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + likeEscapeClause + ")", nil
 		default:
 			return "", fmt.Errorf("array field %s does not support operator %s", f, e.Op)
 		}
@@ -399,13 +409,13 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 	if col, ok := knownStringFields[f]; ok {
 		switch e.Op {
 		case "=":
-			return col + " ILIKE " + b.next("%"+e.Value+"%"), nil
+			return col + " ILIKE " + b.next(likeContains(e.Value)) + likeEscapeClause, nil
 		case "==":
 			return col + " = " + b.next(e.Value), nil
 		case "!=":
 			// NOT ILIKE on NULL is NULL, which would also drop the assets that
 			// have no value for the field; they do not match, so keep them.
-			return "(" + col + " IS NULL OR " + col + " NOT ILIKE " + b.next("%"+e.Value+"%") + ")", nil
+			return "(" + col + " IS NULL OR " + col + " NOT ILIKE " + b.next(likeContains(e.Value)) + likeEscapeClause + ")", nil
 		default:
 			return "", fmt.Errorf("string field %s does not support operator %s", f, e.Op)
 		}
@@ -435,21 +445,23 @@ func buildDSLWhereBase(node *astNode, base int) (string, []any, error) {
 
 // ── helpers (shared with parser) ─────────────────────────────────────────────
 
-// tryParseFieldExpr tries to parse "field op value" at pos.
-func tryParseFieldExpr(s string, pos int) (Expr, int, bool) {
+// tryParseFieldExpr tries to parse "field op value" at pos. A value that opens a
+// quote and never closes is reported as a syntax error rather than handed back
+// as the remainder of the query.
+func tryParseFieldExpr(s string, pos int) (Expr, int, bool, error) {
 	i := pos
 	if i >= len(s) || !isIdentStart(s[i]) {
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
 	for i < len(s) && isIdentChar(s[i]) {
 		i++
 	}
 	field := strings.ToLower(s[pos:i])
 	if !isKnownField(field) {
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
 	if i >= len(s) {
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
 	var op string
 	switch {
@@ -460,30 +472,44 @@ func tryParseFieldExpr(s string, pos int) (Expr, int, bool) {
 		op = string(s[i])
 		i++
 	default:
-		return Expr{}, pos, false
+		return Expr{}, pos, false, nil
 	}
-	value, end := readToken(s, i)
+	value, end, ok := readToken(s, i)
+	if !ok {
+		return Expr{}, pos, false, fmt.Errorf("DSL syntax error: unterminated quoted value")
+	}
 	if end == i {
-		return Expr{}, pos, false
+		// The field and the operator were understood and nothing followed them.
+		// Falling through to the bare-word reader here turned "domain=" into a
+		// full-text search for the seven characters "domain=".
+		return Expr{}, pos, false, fmt.Errorf("DSL syntax error: %s%s needs a value", field, op)
 	}
-	return Expr{Field: field, Op: op, Value: value}, end, true
+	return Expr{Field: field, Op: op, Value: value}, end, true, nil
 }
 
-// readToken reads a quoted or unquoted token starting at pos.
-func readToken(s string, pos int) (string, int) {
+// readToken reads a quoted or unquoted token starting at pos. ok is false when
+// a quoted literal never closes: a value that runs off the end of the query is
+// a syntax error, not a search for the text that happens to follow it.
+func readToken(s string, pos int) (val string, end int, ok bool) {
 	if pos >= len(s) {
-		return "", pos
+		return "", pos, true
 	}
 	if s[pos] == '"' {
+		var b strings.Builder
 		i := pos + 1
-		for i < len(s) && s[i] != '"' {
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) && s[i+1] == '"' {
+				b.WriteByte('"')
+				i += 2
+				continue
+			}
+			if s[i] == '"' {
+				return b.String(), i + 1, true
+			}
+			b.WriteByte(s[i])
 			i++
 		}
-		val := s[pos+1 : i]
-		if i < len(s) {
-			i++
-		}
-		return val, i
+		return "", len(s), false
 	}
 	i := pos
 	for i < len(s) {
@@ -493,7 +519,7 @@ func readToken(s string, pos int) (string, int) {
 		}
 		i += size
 	}
-	return s[pos:i], i
+	return s[pos:i], i, true
 }
 
 func isIdentStart(c byte) bool {
