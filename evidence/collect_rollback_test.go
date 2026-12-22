@@ -26,14 +26,24 @@ func TestCollectKeepsTheBodiesOfARolledBackCollection(t *testing.T) {
 	if _, err := s.writeBody(bytes.NewReader(body), int64(len(body)), hash); err != nil {
 		t.Fatal(err)
 	}
+	// Age the body past the 24h grace period: Collect reaps by file age, so a
+	// fresh write would be skipped however old its row says it is.
+	bodyPath, err := hashPath(s.Dir, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(bodyPath, old, old); err != nil {
+		t.Fatal(err)
+	}
 	const snapshotID = "collect-rollback-body"
 	// A snapshot nothing binds, unreferenced past the grace period: this
 	// collection deletes the row and would reap its body.
 	if _, err := s.DB.Exec(`INSERT INTO traffic_evidence_snapshots
 (id,source_traffic_id,captured_at,url,method,status,req_head,resp_head,req_hash,resp_hash,req_len,resp_len,unreferenced_at)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		snapshotID, "traffic-collect-rollback", time.Now().Add(-48*time.Hour), "http://collect.example/", "GET", 200,
-		"", "", hash, hash, len(body), len(body), time.Now().Add(-48*time.Hour)); err != nil {
+		snapshotID, "traffic-collect-rollback", old.Unix(), "http://collect.example/", "GET", 200,
+		"", "", hash, hash, len(body), len(body), old); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.DB.Exec(`DELETE FROM traffic_evidence_snapshots WHERE id=$1`, snapshotID) })
