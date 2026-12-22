@@ -222,7 +222,25 @@ func PostgresDSN() (dsn, source string, err error) {
 	if db.Host != "" || db.DBName != "" || db.User != "" {
 		return db.buildDSN(), "config file " + Path() + " (database fields)", nil
 	}
-	return "", "", fmt.Errorf("no database config found: ARTEX_PG_DSN is not set, ARTEX_PG_HOST/USER/PASSWORD/DBNAME are not set, and config file %s provides no database (dsn or host/user/dbname). Create the config file or set the environment variable and retry", Path())
+	msg := fmt.Sprintf("no database config found: ARTEX_PG_DSN is not set, ARTEX_PG_HOST/USER/PASSWORD/DBNAME are not set, and config file %s provides no database (dsn or host/user/dbname). Create the config file or set the environment variable and retry", Path())
+	if set := ignoredPGComponents(); len(set) > 0 {
+		msg += "; these are set but cannot identify a database on their own: " + strings.Join(set, ", ") +
+			" (set ARTEX_PG_HOST, ARTEX_PG_USER or ARTEX_PG_DBNAME with them)"
+	}
+	return "", "", errors.New(msg)
+}
+
+// ignoredPGComponents names the component variables that are set but cannot say
+// what to connect to, so a startup failure can explain why they did not take
+// effect instead of leaving the operator to guess.
+func ignoredPGComponents() []string {
+	var set []string
+	for _, name := range []string{"ARTEX_PG_PORT", "ARTEX_PG_SSLMODE", "ARTEX_PG_PASSWORD"} {
+		if strings.TrimSpace(os.Getenv(name)) != "" {
+			set = append(set, name)
+		}
+	}
+	return set
 }
 
 // postgresDSNFromEnv assembles a URL from the component environment variables.
@@ -238,6 +256,13 @@ func postgresDSNFromEnv() (dsn string, ok bool, err error) {
 	if host == "" && user == "" && password == "" && dbname == "" && portStr == "" && ssl == "" {
 		return "", false, nil
 	}
+	// A component set describes one connection only when it names what to
+	// connect to. A port, an sslmode or a password on its own cannot: taken as a
+	// configured database it shadows the config file with a localhost connection
+	// nobody asked for, and a password with no user is dropped from the URL.
+	if host == "" && user == "" && dbname == "" {
+		return "", false, nil
+	}
 	port := 0
 	if portStr != "" {
 		n, convErr := strconv.Atoi(portStr)
@@ -245,6 +270,9 @@ func postgresDSNFromEnv() (dsn string, ok bool, err error) {
 			return "", true, fmt.Errorf("ARTEX_PG_PORT %q is not a TCP port", portStr)
 		}
 		port = n
+	}
+	if password != "" && user == "" {
+		return "", true, errors.New("ARTEX_PG_PASSWORD is set without ARTEX_PG_USER: a password cannot be used without a user")
 	}
 	return Database{
 		Host: host, Port: port, User: user, Password: password, DBName: dbname, SSLMode: ssl,
