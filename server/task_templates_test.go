@@ -86,6 +86,91 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 	}
 }
 
+// A category that no longer exists is answered the way POST /api/tasks answers
+// it: a 400 that names the category, not a 500 carrying the database's foreign-key
+// message. Both endpoints that take a category_id are covered.
+func TestTaskTemplateHTTPMissingCategoryIsBadRequest(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	defer m.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer stopTestServer(t, s, cancel)
+	h := s.Handler()
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, path string, body any) (int, map[string]any) {
+		var data []byte
+		if body != nil {
+			data, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(data))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	missing := int64(9000000000) + time.Now().UnixNano()%1000
+	code, body := do(http.MethodPost, "/api/task-templates", map[string]any{
+		"name": fmt.Sprintf("missing-category-%d", time.Now().UnixNano()), "description": "description", "goal": "goal",
+		"category_id": missing,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("create with a missing category status=%d body=%v, want %d", code, body, http.StatusBadRequest)
+	}
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "task category not found") {
+		t.Fatalf("create error = %q, want it to name the category", msg)
+	}
+	if msg, _ := body["error"].(string); strings.Contains(msg, "SQLSTATE") || strings.Contains(msg, "foreign key") {
+		t.Fatalf("the raw database error reached the response: %q", msg)
+	}
+
+	code, created := do(http.MethodPost, "/api/task-templates", map[string]any{
+		"name": fmt.Sprintf("patch-category-%d", time.Now().UnixNano()), "description": "description", "goal": "goal",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%v", code, created)
+	}
+	id := int64(created["id"].(float64))
+	t.Cleanup(func() { _, _ = m.pg.DeleteTaskTemplate(id) })
+	code, body = do(http.MethodPatch, fmt.Sprintf("/api/task-templates/%d", id), map[string]any{"category_id": missing})
+	if code != http.StatusBadRequest {
+		t.Fatalf("patch with a missing category status=%d body=%v, want %d", code, body, http.StatusBadRequest)
+	}
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "task category not found") {
+		t.Fatalf("patch error = %q, want it to name the category", msg)
+	}
+}
+
+// The missing-category error is answered with the same 400 POST /api/tasks gives
+// for the same mistake, and the raw database message never reaches the response.
+func TestWriteTaskTemplateErrMapsMissingCategory(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeTaskTemplateErr(rec, db.ErrTaskTemplateCategoryNotFound)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := out["error"].(string); msg != "task category not found or invalid" {
+		t.Fatalf("error = %q", msg)
+	}
+	// Every other failure keeps its own answer: this one did not become a catch-all.
+	rec = httptest.NewRecorder()
+	writeTaskTemplateErr(rec, db.ErrTaskTemplateNotFound)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("not-found status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
+
 func TestConversationPatchReturnsPinState(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

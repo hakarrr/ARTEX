@@ -89,6 +89,11 @@ func writeTaskTemplateErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, "template name already exists")
 	case errors.Is(err, db.ErrTaskTemplateNotFound):
 		writeErr(w, http.StatusNotFound, "task template not found")
+	case errors.Is(err, db.ErrTaskTemplateCategoryNotFound):
+		// The same answer POST /api/tasks gives for a category that is gone, and
+		// the same status: a request naming a row that no longer exists is the
+		// caller's mistake, not a server fault.
+		writeErr(w, http.StatusBadRequest, "task category not found or invalid")
 	default:
 		writeErr(w, http.StatusInternalServerError, err.Error())
 	}

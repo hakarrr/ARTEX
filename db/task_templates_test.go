@@ -3,6 +3,8 @@ package db
 import (
 	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5/pgconn"
 	"strings"
 	"sync"
 	"testing"
@@ -133,5 +135,71 @@ func TestTaskTemplateDisjointPatchesCompose(t *testing.T) {
 	}
 	if got == nil || got.Description != description || got.Goal != goal {
 		t.Fatalf("disjoint patches lost an update: %+v", got)
+	}
+}
+
+// A category that is gone (deleted while the form was open) or was never there is
+// the caller's mistake: the db layer names it, so the handler can answer 400
+// instead of passing a raw foreign-key violation through as a 500.
+func TestTaskTemplateRejectsAMissingCategory(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	suffix := time.Now().UnixNano()
+	missing := int64(9000000000) + suffix%1000
+	if _, err := d.CreateTaskTemplate(TaskTemplateInput{
+		Name:        fmt.Sprintf("Missing category %d", suffix),
+		Description: "description",
+		Goal:        "goal",
+		CategoryID:  &missing,
+	}); !errors.Is(err, ErrTaskTemplateCategoryNotFound) {
+		t.Fatalf("create with a missing category = %v, want %v", err, ErrTaskTemplateCategoryNotFound)
+	}
+
+	created, err := d.CreateTaskTemplate(TaskTemplateInput{
+		Name:        fmt.Sprintf("No category %d", suffix),
+		Description: "description",
+		Goal:        "goal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, err := d.DeleteTaskTemplate(created.ID)
+		cleanupErr(t, "template", err)
+	})
+	if _, err := d.PatchTaskTemplate(created.ID, TaskTemplatePatch{SetCategoryID: true, CategoryID: &missing}); !errors.Is(err, ErrTaskTemplateCategoryNotFound) {
+		t.Fatalf("patch with a missing category = %v, want %v", err, ErrTaskTemplateCategoryNotFound)
+	}
+	// The refused patch changed nothing: the template is still uncategorized.
+	got, err := d.GetTaskTemplate(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CategoryID != nil {
+		t.Fatalf("a refused patch stored category_id = %v", *got.CategoryID)
+	}
+}
+
+// Only the category's own foreign key is the caller's mistake. A different
+// constraint on the same table, or a different code on the same constraint, keeps
+// its raw error: turning every 23503 into "category not found" would hide a real
+// server fault behind a 400.
+func TestTaskTemplateCategoryViolationDetection(t *testing.T) {
+	category := &pgconn.PgError{Code: "23503", ConstraintName: "task_templates_category_id_fkey"}
+	if !taskTemplateCategoryViolation(fmt.Errorf("insert: %w", category)) {
+		t.Fatal("a wrapped category foreign-key violation was not detected")
+	}
+	if taskTemplateCategoryViolation(&pgconn.PgError{Code: "23503", ConstraintName: "task_templates_other_fkey"}) {
+		t.Fatal("another foreign key on the table was read as the category")
+	}
+	if taskTemplateCategoryViolation(&pgconn.PgError{Code: "23505", ConstraintName: "task_templates_category_id_fkey"}) {
+		t.Fatal("a unique violation on the category constraint was read as a missing row")
+	}
+	if taskTemplateCategoryViolation(errors.New("connection refused")) {
+		t.Fatal("an ordinary error was read as a category violation")
 	}
 }
