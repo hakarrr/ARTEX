@@ -71,3 +71,38 @@ func TestIsDSNSecretParamMatchesEndingsOnly(t *testing.T) {
 		}
 	}
 }
+
+// The libpq keyword form has the same root cause: the scanner knew auth,
+// password, passwd, pgpassword and sslpassword, so a bare pwd= or pass= in a
+// DSN printed its value.
+func TestRedactMasksBarePasswordKeywords(t *testing.T) {
+	secret := "hunter2swordfish"
+	cases := []string{
+		"host=db user=u pwd=" + secret,
+		"host=db user=u pass=" + secret,
+		"host=db user=u PASS=" + secret,
+		"host=db user=u Pwd = " + secret,
+		"host=db user=u pass='" + secret + "'",
+	}
+	for _, dsn := range cases {
+		if out := Redact(dsn); strings.Contains(out, secret) {
+			t.Fatalf("Redact(%q) printed the secret: %q", dsn, out)
+		}
+	}
+	// A keyword that merely contains one of the spellings is not a password.
+	plain := "host=db user=u bypass=ok passfile=/run/secret sslmode=require"
+	if out := Redact(plain); out != plain {
+		t.Fatalf("Redact(%q) changed an ordinary DSN to %q", plain, out)
+	}
+}
+
+// The replacement keeps the spelling the configuration used. A length switch
+// used to choose it, which cannot tell "pass" from "auth": both are four bytes.
+func TestRedactKeepsTheKeywordItMasked(t *testing.T) {
+	if out := Redact("host=db pass=hunter2swordfish"); !strings.Contains(out, "pass=****") {
+		t.Fatalf("Redact masked pass= as something else: %q", out)
+	}
+	if out := Redact("host=db auth=hunter2swordfish"); !strings.Contains(out, "auth=****") {
+		t.Fatalf("Redact masked auth= as something else: %q", out)
+	}
+}

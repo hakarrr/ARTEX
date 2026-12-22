@@ -291,7 +291,7 @@ func hasNonASCII(s string) bool {
 // libpqPassword is the regexp keyword matcher. Unicode case folding can change a
 // keyword's byte length (U+017F folds to s, the Kelvin sign K to k), which the
 // byte scanner below cannot model, so any input holding a non-ASCII byte uses it.
-var libpqPassword = regexp.MustCompile(`(?i)\b((?:ssl|pg)?password|passwd|auth)\s*=\s*`)
+var libpqPassword = regexp.MustCompile(`(?i)\b((?:ssl|pg)?password|passwd|pass|pwd|auth)\s*=\s*`)
 
 // findLibpqPassword locates the next occurrence of
 // (?i)\b((?:ssl|pg)?password|passwd|auth)\s*=\s* in s, returning
@@ -305,7 +305,7 @@ func findLibpqPassword(s string) (start, keyEnd, valStart int, ok bool) {
 		}
 		return loc[0], loc[3], loc[1], true
 	}
-	const minKeyLen = len("auth")
+	const minKeyLen = len("pwd")
 	for i := 0; i+minKeyLen <= len(s); i++ {
 		if i > 0 && isASCIIWord(s[i-1]) {
 			continue
@@ -318,6 +318,9 @@ func findLibpqPassword(s string) (start, keyEnd, valStart int, ok bool) {
 				kEnd = i + 4
 			}
 		case 'p', 'P':
+			// Longer spellings first: "password" and "passwd" both start with
+			// "pass", and stopping at the shorter one would leave the rest of
+			// the keyword in the output.
 			switch {
 			case i+10 <= len(s) && strings.EqualFold(s[i:i+10], "pgpassword"):
 				kEnd = i + 10
@@ -325,6 +328,10 @@ func findLibpqPassword(s string) (start, keyEnd, valStart int, ok bool) {
 				kEnd = i + 8
 			case i+6 <= len(s) && strings.EqualFold(s[i:i+6], "passwd"):
 				kEnd = i + 6
+			case i+4 <= len(s) && strings.EqualFold(s[i:i+4], "pass"):
+				kEnd = i + 4
+			case i+3 <= len(s) && strings.EqualFold(s[i:i+3], "pwd"):
+				kEnd = i + 3
 			}
 		case 's', 'S':
 			if i+11 <= len(s) && strings.EqualFold(s[i:i+11], "sslpassword") {
@@ -400,25 +407,11 @@ func redactKeywordPasswords(dsn string) string {
 	out.Grow(len(dsn))
 	for {
 		out.WriteString(dsn[:start])
-		key := dsn[start:keyEnd]
-		if hasNonASCII(key) {
-			// Keep the spelling: a Unicode keyword's byte length does not say
-			// which keyword it is.
-			out.WriteString(strings.ToLower(key) + "=****")
-		} else {
-			switch keyEnd - start {
-			case len("pgpassword"):
-				out.WriteString("pgpassword=****")
-			case len("sslpassword"):
-				out.WriteString("sslpassword=****")
-			case len("passwd"):
-				out.WriteString("passwd=****")
-			case len("auth"):
-				out.WriteString("auth=****")
-			default:
-				out.WriteString("password=****")
-			}
-		}
+		// Keep the spelling the configuration used. A length switch used to pick
+		// the replacement here, which cannot tell "pass" from "auth": they are
+		// both four bytes, and a Unicode keyword's byte length says nothing at
+		// all about which keyword it is.
+		out.WriteString(strings.ToLower(dsn[start:keyEnd]) + "=****")
 		var quote byte
 		if i < len(dsn) && (dsn[i] == '\'' || dsn[i] == '"') {
 			quote = dsn[i]
