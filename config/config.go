@@ -350,36 +350,42 @@ func findLibpqPassword(s string) (start, keyEnd, valStart int, ok bool) {
 	return 0, 0, 0, false
 }
 
+// secretParamSuffixes are the endings a query or fragment parameter name takes
+// when it carries a secret. The test used to be an exact list keyed by the
+// length of the name, so it only ever held the spellings someone had already
+// seen printed in a log: pwd, pass, private_key, x-api-key, client_key,
+// db_password and signature all reached the log-safe view unmasked. Matching
+// the ending covers the spellings nobody has written down yet, and the
+// separators are folded to '_' first so x-api-key and x.api.key read the same.
+var secretParamSuffixes = []string{
+	"password", "passwd", "pwd", "pass", "secret", "token", "apikey", "api_key",
+	"key", "signature", "sig", "auth", "credential", "credentials", "bearer",
+	"sas", "session", "cookie",
+}
+
+var secretParamSeparators = strings.NewReplacer("-", "_", ".", "_", " ", "_")
+
+// isSecretParamName reports whether a parameter name carries a secret. It is
+// deliberately a suffix test: a name that ends in one of these is a secret far
+// more often than it is a harmless parameter, and masking a harmless one costs
+// a little legibility while printing a secret costs the secret.
+func isSecretParamName(key string) bool {
+	k := secretParamSeparators.Replace(strings.ToLower(strings.TrimSpace(key)))
+	if k == "" {
+		return false
+	}
+	for _, suffix := range secretParamSuffixes {
+		if strings.HasSuffix(k, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // isDSNSecretParam reports whether a URL query or fragment parameter carries a
 // secret.
 func isDSNSecretParam(key string) bool {
-	if hasNonASCII(key) {
-		// Unicode case folding can change the byte length of a word (the Kelvin
-		// sign K folds to k), so the length switch below cannot decide.
-		key = strings.ToLower(key)
-	}
-	switch len(key) {
-	case 4:
-		return strings.EqualFold(key, "auth")
-	case 5:
-		return strings.EqualFold(key, "token")
-	case 6:
-		return strings.EqualFold(key, "apikey") || strings.EqualFold(key, "secret") || strings.EqualFold(key, "passwd")
-	case 7:
-		return strings.EqualFold(key, "api_key") || strings.EqualFold(key, "api-key")
-	case 8:
-		return strings.EqualFold(key, "password") || strings.EqualFold(key, "id_token")
-	case 10:
-		return strings.EqualFold(key, "auth_token") || strings.EqualFold(key, "auth-token") || strings.EqualFold(key, "pgpassword")
-	case 11:
-		return strings.EqualFold(key, "sslpassword")
-	case 12:
-		return strings.EqualFold(key, "access_token") || strings.EqualFold(key, "access-token")
-	case 13:
-		return strings.EqualFold(key, "refresh_token") || strings.EqualFold(key, "client_secret") || strings.EqualFold(key, "client-secret")
-	default:
-		return false
-	}
+	return isSecretParamName(key)
 }
 
 // redactKeywordPasswords consumes escaped characters as part of the password,
