@@ -460,8 +460,16 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 	})
 }
 
+// Collect reaps snapshot rows and body files that nothing references any more.
+// The row decisions and the file list are made in one transaction, but the
+// unlink happens only after it commits: a collection that rolls back (a walk or
+// remove error, a dropped connection, a shutdown) must leave every body its
+// surviving rows still reference in place, because a deleted body cannot be
+// recovered from the database.
 func (s *Store) Collect(ctx context.Context, now time.Time) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	var reap []string
+	err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		reap = reap[:0]
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
 WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now); err != nil {
 			return err
@@ -509,7 +517,8 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 				if now.Sub(info.ModTime()) < 24*time.Hour {
 					return nil
 				}
-				return os.Remove(path)
+				reap = append(reap, path)
+				return nil
 			})
 			if err != nil {
 				return err
@@ -517,6 +526,24 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	for _, path := range reap {
+		// A body re-written between the listing and here is referenced again:
+		// its grace period was refreshed, so it stays.
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) < 24*time.Hour {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			slog.Warn("[evidence] unreferenced body not reaped", "path", path, "err", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) RunGC(ctx context.Context) {
