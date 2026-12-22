@@ -165,22 +165,23 @@ func writeFindingSummary(b *strings.Builder, name, summary string, single bool) 
 	if summary == headingName(name) {
 		return
 	}
-	if summary == name {
-		// The heading shows this text with the markers headingName drops and any
-		// part it had to cut, so the full text is kept here. Render its markers
-		// literally: a name like "## Confirmed by operator" must not start a
-		// heading of its own in the exported report.
-		summary = escapeHeadingMarkers(summary)
-	}
+	// Render the markers literally for every summary, not only for one that
+	// repeats the name: a summary like "payload reflected\n===" would turn the
+	// line above it into a setext heading and restructure the document, and the
+	// same is true of "## Confirmed by operator" and a "***" line.
+	summary = escapeHeadingMarkers(summary)
 	if single {
 		b.WriteString("## Summary\n\n")
 	}
 	fmt.Fprintf(b, "%s\n\n", nz(summary, "_No summary provided._"))
 }
 
-// escapeHeadingMarkers escapes the heading and quote markers at the start of
-// each line, so text that repeats a finding's name cannot add structure to the
-// report.
+// escapeHeadingMarkers escapes the markers at the start of each line that would
+// give the text structure of its own inside the report: an ATX heading, a
+// blockquote, and a line that is only an underline, which Markdown reads as a
+// setext heading or a thematic break under the line above it. List markers are
+// left alone: a finding summary may legitimately carry a list, and a list cannot
+// restructure the sections around it.
 func escapeHeadingMarkers(s string) string {
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
@@ -188,12 +189,41 @@ func escapeHeadingMarkers(s string) string {
 		if trimmed == "" {
 			continue
 		}
-		if c := trimmed[0]; c == '#' || c == '>' {
+		indent := line[:len(line)-len(trimmed)]
+		switch c := trimmed[0]; {
+		case c == '#' || c == '>':
 			escaped := strings.ReplaceAll(trimmed, string(c), `\`+string(c))
-			lines[i] = line[:len(line)-len(trimmed)] + escaped
+			lines[i] = indent + escaped
+		case isUnderlineLine(trimmed):
+			lines[i] = indent + `\` + trimmed
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// isUnderlineLine reports whether a line is only an underline: three or more of
+// '=', '-', '*' or '_', which Markdown turns into a setext heading underline or
+// a thematic break.
+func isUnderlineLine(line string) bool {
+	if len(line) < 3 {
+		return false
+	}
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '=', '-', '*', '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// singleLine collapses a value written into a one-line field, so a newline in it
+// cannot end the list item and start a block of its own.
+func singleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.ReplaceAll(s, "\r", " ")
 }
 
 func reportTime(t time.Time) string {
