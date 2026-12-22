@@ -812,7 +812,42 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		st.VulnClasses = append(st.VulnClasses, vulnclass)
 	}
 	sort.Strings(st.VulnClasses)
+	// The counts above include archived findings, so the task filter has to offer
+	// the tasks those findings belong to as well. Their finding rows were compacted
+	// into the archive, so the live query cannot see them.
+	cold, err := d.archivedFindingTaskOptions()
+	if err != nil {
+		return nil, err
+	}
+	st.Tasks = append(st.Tasks, cold...)
 	return st, nil
+}
+
+// archivedFindingTaskOptions lists cold tasks that still have findings, so the
+// findings page can filter by them. The counts come from the archive summary,
+// which is what the stat cards add up.
+func (d *DB) archivedFindingTaskOptions() ([]FindingTaskOption, error) {
+	rows, err := d.Query(`SELECT task.id, COALESCE(task.name,''), COALESCE(task.description,''),
+       COALESCE((archive.aggregate_stats->'finding_stats'->>'total')::int, 0)
+FROM task_archives archive JOIN tasks task ON task.id=archive.task_id
+WHERE task.archived_at IS NOT NULL
+ORDER BY task.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FindingTaskOption
+	for rows.Next() {
+		var opt FindingTaskOption
+		if err := rows.Scan(&opt.ID, &opt.Name, &opt.Description, &opt.Count); err != nil {
+			return nil, err
+		}
+		if opt.Count <= 0 {
+			continue
+		}
+		out = append(out, opt)
+	}
+	return out, rows.Err()
 }
 
 // GetFinding returns a single finding row (with task_description joined and the
