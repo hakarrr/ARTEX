@@ -145,6 +145,9 @@ type HARContent struct {
 	MimeType string `json:"mimeType"`
 	Text     string `json:"text,omitempty"`
 	Encoding string `json:"encoding,omitempty"`
+	// Compression is the number of bytes the content encoding saved: size minus
+	// the bytes on the wire. HAR 1.2 leaves it out when the body was not encoded.
+	Compression int `json:"compression,omitempty"`
 }
 
 type HARHeader struct {
@@ -640,8 +643,8 @@ func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
 	// store an exchange its own body search cannot find. Decoding is CPU work on
 	// up to maxIndexBody bytes, so it runs before the write lock as the recorder
 	// does.
-	reqIdx, reqDecoded := indexBody(ex.reqHdr, ex.reqBody)
-	respIdx, respDecoded := indexBody(ex.respHdr, ex.respBody)
+	reqIdx, reqDecoded := indexBodySniffing(ex.reqHdr, ex.reqBody)
+	respIdx, respDecoded := indexBodySniffing(ex.respHdr, ex.respBody)
 
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -815,12 +818,22 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 			}
 		}
 
+		// HAR 1.2 defines content.size as the size of the returned content, which
+		// is the decoded body, and content.compression as the bytes the encoding
+		// saved. A compressed body exported with size = the wire length tells a
+		// consumer the response was small when it was not.
 		harContent := HARContent{
 			Size:     len(respBytes),
 			MimeType: r.contentType,
 		}
 		if len(respBytes) > 0 {
 			harContent.Text, harContent.Encoding = encodeHARBody(respBytes)
+			if decoded, ok := decodeBodySniffing(harHeadersToHTTP(respHeaders), respBytes, maxIndexBody); ok {
+				harContent.Size = len(decoded)
+				if saved := len(decoded) - len(respBytes); saved > 0 {
+					harContent.Compression = saved
+				}
+			}
 		}
 
 		harResp := HARResponse{

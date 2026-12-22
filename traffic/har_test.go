@@ -3,6 +3,7 @@ package traffic
 import (
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -961,5 +962,123 @@ func TestHARImportIndexesADecodedCompressedBody(t *testing.T) {
 		if row.URL == "https://target.example/passwd" && row.RespLen != len(wire) {
 			t.Fatalf("stored response length = %d, want the compressed %d", row.RespLen, len(wire))
 		}
+	}
+}
+
+// A HAR written by another tool can carry the compressed bytes with no
+// Content-Encoding header, or with one that no longer matches the bytes. The
+// import reads the encoding from the bytes then, so the body is still searchable
+// after the import instead of being indexed as a binary blob.
+func TestHARImportDecodesABodyWhoseHeaderIsMissingOrWrong(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	const gzNeedle = "GZ-NOHDR-NEEDLE"
+	const gzWrongNeedle = "GZ-IDENTITY-NEEDLE"
+	const zlibNeedle = "ZLIB-NOHDR-NEEDLE"
+	gzipped := func(s string) []byte {
+		var b bytes.Buffer
+		w := gzip.NewWriter(&b)
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	zlibbed := func(s string) []byte {
+		var b bytes.Buffer
+		w := zlib.NewWriter(&b)
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	entry := func(url string, body []byte, headers string) string {
+		return fmt.Sprintf(`{"startedDateTime":"2026-12-22T10:00:00.000Z","time":5,
+"request":{"method":"GET","url":%q,"httpVersion":"HTTP/1.1","headers":[{"name":"Accept","value":"*/*"}],"queryString":[],"cookies":[],"headersSize":-1,"bodySize":0},
+"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":%s,"cookies":[],
+"content":{"size":%d,"mimeType":"text/plain","text":%q,"encoding":"base64"},"redirectURL":"","headersSize":-1,"bodySize":%d},
+"cache":{},"timings":{"send":0,"wait":1,"receive":1}}`,
+			url, headers, len(body), base64.StdEncoding.EncodeToString(body), len(body))
+	}
+	raw := `{"log":{"version":"1.2","creator":{"name":"t","version":"1"},"entries":[` +
+		entry("https://h1.example/a", gzipped(gzNeedle), `[{"name":"Content-Type","value":"text/plain"}]`) + `,` +
+		entry("https://h2.example/a", gzipped(gzWrongNeedle), `[{"name":"Content-Type","value":"text/plain"},{"name":"Content-Encoding","value":"identity"}]`) + `,` +
+		entry("https://h3.example/a", zlibbed(zlibNeedle), `[{"name":"Content-Type","value":"text/plain"}]`) +
+		`]}}`
+
+	if res, err := tr.ImportHAR([]byte(raw), HARImportOptions{}); err != nil {
+		t.Fatal(err)
+	} else if res.Imported != 3 {
+		t.Fatalf("imported = %d, want 3 (%v)", res.Imported, res.Errors)
+	}
+	for _, needle := range []string{gzNeedle, gzWrongNeedle, zlibNeedle} {
+		found, err := tr.queryForTasks("", "", needle, 0, 10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(found) != 1 {
+			t.Fatalf("body search for %q found %d exchanges, want 1", needle, len(found))
+		}
+	}
+}
+
+// HAR 1.2 defines content.size as the size of the returned content, which is the
+// decoded body, and content.compression as the bytes the encoding saved. An
+// export that wrote the wire length for a compressed body told a consumer the
+// response was small, and left out how much the encoding saved.
+func TestHARExportReportsDecodedContentSize(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	plain := "EXPORT-SIZE-NEEDLE " + strings.Repeat("compressible text ", 64)
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	if _, err := zw.Write([]byte(plain)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wire := compressed.Bytes()
+	raw := fmt.Sprintf(`{"log":{"version":"1.2","creator":{"name":"t","version":"1"},"entries":[{
+"startedDateTime":"2026-12-22T10:00:00.000Z","time":5,
+"request":{"method":"GET","url":"https://size.example/a","httpVersion":"HTTP/1.1","headers":[{"name":"Accept-Encoding","value":"gzip"}],"queryString":[],"cookies":[],"headersSize":-1,"bodySize":0},
+"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[{"name":"Content-Type","value":"text/plain"},{"name":"Content-Encoding","value":"gzip"}],"cookies":[],
+"content":{"size":%d,"mimeType":"text/plain","text":%q,"encoding":"base64"},"redirectURL":"","headersSize":-1,"bodySize":%d},
+"cache":{},"timings":{"send":0,"wait":1,"receive":1}}]}}`,
+		len(wire), base64.StdEncoding.EncodeToString(wire), len(wire))
+	if res, err := tr.ImportHAR([]byte(raw), HARImportOptions{}); err != nil {
+		t.Fatal(err)
+	} else if res.Imported != 1 {
+		t.Fatalf("imported = %d, want 1 (%v)", res.Imported, res.Errors)
+	}
+	doc, meta, err := tr.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Log == nil || len(doc.Log.Entries) != 1 {
+		t.Fatalf("entries = %d, want 1 (meta %+v)", len(doc.Log.Entries), meta)
+	}
+	content := doc.Log.Entries[0].Response.Content
+	if content.Size != len(plain) {
+		t.Fatalf("content.size = %d, want the decoded %d", content.Size, len(plain))
+	}
+	if content.Compression != len(plain)-len(wire) {
+		t.Fatalf("content.compression = %d, want %d", content.Compression, len(plain)-len(wire))
+	}
+	if content.Encoding != "base64" || content.Text == "" {
+		t.Fatalf("the body is still exported as base64 text: %+v", content)
 	}
 }

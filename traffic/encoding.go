@@ -73,6 +73,57 @@ func decodeBodyReader(header http.Header, body io.Reader, limit int) (out []byte
 	return out, true
 }
 
+// indexBodySniffing is indexBody for text whose encoding header may be missing or
+// wrong, which is what a HAR written by another tool can carry.
+func indexBodySniffing(header http.Header, body []byte) (text string, ok bool) {
+	ct := header.Get("Content-Type")
+	if isBinaryBody(ct, nil) {
+		return "", false
+	}
+	decoded, ok := decodeBodySniffing(header, body, maxIndexBody)
+	if !ok {
+		return "", false
+	}
+	if isBinaryBody(ct, decoded) {
+		return "", true
+	}
+	return string(decoded), true
+}
+
+// decodeBodySniffing undoes the encoding of a body whose header may be missing
+// or wrong. A HAR exported by another tool can carry the compressed bytes with no
+// Content-Encoding header at all, or with one that no longer matches the bytes; the
+// declared encoding is tried first, then the two forms the bytes themselves prove:
+// gzip's magic and a zlib header. Brotli is not self-identifying, so a brotli body
+// still needs its header.
+func decodeBodySniffing(header http.Header, body []byte, limit int) (out []byte, ok bool) {
+	if out, ok := decodeBody(header, body, limit); ok {
+		return out, true
+	}
+	if len(body) < 2 {
+		return nil, false
+	}
+	if body[0] == 0x1f && body[1] == 0x8b {
+		return decodeBodyReader(http.Header{"Content-Encoding": {"gzip"}}, bytes.NewReader(body), limit)
+	}
+	if hasZlibHeader(body) {
+		return decodeBodyReader(http.Header{"Content-Encoding": {"deflate"}}, bytes.NewReader(body), limit)
+	}
+	return nil, false
+}
+
+// hasZlibHeader reports whether body starts with an RFC 1950 header: the low
+// nibble of the first byte is 8 (deflate), the window size is legal, no preset
+// dictionary is declared, and the two-byte header checks out modulo 31. It is the
+// same test newDeflateReader uses to tell zlib from a raw deflate stream.
+func hasZlibHeader(body []byte) bool {
+	if len(body) < 2 {
+		return false
+	}
+	return body[0]&0x0f == 8 && body[0]>>4 <= 7 && body[1]&0x20 == 0 &&
+		(uint16(body[0])<<8|uint16(body[1]))%31 == 0
+}
+
 // indexBody returns the full-text index text of a compressed body. ok is false
 // when the body is not one decodeBody handles, and the index text spill
 // computes stands. It does no locking, so callers run it before taking wmu.
