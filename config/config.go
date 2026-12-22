@@ -95,9 +95,14 @@ func defaultKeyDir(base string) string {
 // (…/go-build/…, the cache-hit case — NOT under os.TempDir(), which is why the
 // old temp-only check failed intermittently). In both cases the binary is
 // throwaway, so config/data must resolve against the CWD.
+//
+// The temp dir has to be a proper ancestor: `go run` builds in a subdirectory of
+// it, so a binary installed in the temp dir itself keeps its own directory, and
+// a temp dir at the filesystem root (which "contains" every path) is not a
+// signal at all.
 func isGoRunDir(dir string) bool {
-	if tmp := os.TempDir(); tmp != "" {
-		if rel, err := filepath.Rel(tmp, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if tmp := filepath.Clean(os.TempDir()); tmp != string(filepath.Separator) && tmp != "." {
+		if rel, err := filepath.Rel(tmp, dir); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
 		}
 	}
@@ -174,7 +179,12 @@ func SkillDir() (string, error) {
 			d = filepath.Join(BaseDir(), "skills")
 		}
 	}
-	_ = os.MkdirAll(d, 0o755)
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		// The caller aborts startup on this error, which is the point: a skill
+		// root that does not exist would otherwise surface as a panel with no
+		// skills and no reason for it.
+		return "", fmt.Errorf("create skill dir %s: %w", d, err)
+	}
 	return d, nil
 }
 
