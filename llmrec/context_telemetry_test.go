@@ -42,6 +42,7 @@ func (p syntheticTelemetryProvider) Stream(context.Context, llm.CompletionReques
 			StopReason: "end_turn",
 			Usage:      llm.Usage{OutputTokens: p.usage.OutputTokens},
 		}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
 	}
 }
 

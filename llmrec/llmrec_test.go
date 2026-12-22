@@ -2,6 +2,7 @@ package llmrec
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"testing"
@@ -141,11 +142,95 @@ func TestStopSinkSeesFinalStopReason(t *testing.T) {
 	if len(got) != 2 || got[0] != "refusal" || got[1] != "stop" {
 		t.Fatalf("sink saw %q, want [refusal stop]", got)
 	}
+	// A consumer may stop as soon as it receives the terminal marker. The call is
+	// still complete, so its stop reason must reach the sink on this path too.
+	var stoppedEarly []string
+	earlyCtx := WithStopSink(context.Background(), func(stop string) { stoppedEarly = append(stoppedEarly, stop) })
+	for ev, err := range recorder.Stream(earlyCtx, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type == llm.SEMessageStop {
+			break
+		}
+	}
+	if len(stoppedEarly) != 1 || stoppedEarly[0] != "refusal" {
+		t.Fatalf("sink after consumer stopped on message_stop = %q, want [refusal]", stoppedEarly)
+	}
 	// Without a sink on the context nothing is reported and nothing breaks.
 	for _, err := range recorder.Stream(context.Background(), llm.CompletionRequest{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCancellationBeforeTerminalEventIsNotSuccess(t *testing.T) {
+	var reported []string
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = WithStopSink(ctx, func(stop string) { reported = append(reported, stop) })
+	recorder := Wrap(cancelBeforeStopProvider{cancel: cancel}, nil, "model", "profile", "", "", func() bool { return false })
+	var gotErr error
+	for _, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("stream error = %v, want context.Canceled", gotErr)
+	}
+	if len(reported) != 0 {
+		t.Fatalf("stop sink saw %q after cancellation, want no report", reported)
+	}
+}
+
+type cancelBeforeStopProvider struct {
+	completeProvider
+	cancel context.CancelFunc
+}
+
+func (p cancelBeforeStopProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil) {
+			return
+		}
+		p.cancel()
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func TestCleanEOFBeforeMessageStopIsAnError(t *testing.T) {
+	var reported []string
+	ctx := WithStopSink(context.Background(), func(stop string) { reported = append(reported, stop) })
+	recorder := Wrap(incompleteStreamProvider{}, nil, "model", "profile", "", "", func() bool { return false })
+	var gotErr error
+	for _, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("clean EOF before message_stop was treated as a successful completion")
+	}
+	if got := errorType(gotErr); got != "incomplete_stream" {
+		t.Fatalf("error type = %q, want incomplete_stream", got)
+	}
+	if len(reported) != 0 {
+		t.Fatalf("stop sink saw %q for incomplete stream, want no report", reported)
+	}
+}
+
+// incompleteStreamProvider models a provider whose transport ends cleanly before
+// the terminal message_stop event arrives.
+type incompleteStreamProvider struct{ completeProvider }
+
+func (incompleteStreamProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial"}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil)
 	}
 }
 

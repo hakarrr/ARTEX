@@ -123,6 +123,8 @@ func errorType(err error) string {
 	switch {
 	case errors.Is(err, errStreamAbandoned):
 		return "stream_abandoned"
+	case errors.Is(err, errStreamIncomplete):
+		return "incomplete_stream"
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return "canceled"
 	default:

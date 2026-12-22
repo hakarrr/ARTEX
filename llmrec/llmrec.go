@@ -20,7 +20,10 @@ import (
 // errStreamAbandoned marks a stream whose consumer stopped reading before
 // message_stop while its context was still live. The call did not complete,
 // so it is metered as an error rather than inferred from ctx.Err().
-var errStreamAbandoned = errors.New("llmrec: consumer stopped reading before message_stop")
+var (
+	errStreamAbandoned  = errors.New("llmrec: consumer stopped reading before message_stop")
+	errStreamIncomplete = errors.New("llmrec: provider stream ended before message_stop")
+)
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
@@ -232,15 +235,31 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				case !complete:
 					finish(errStreamAbandoned)
 				default:
+					// The terminal marker completed the call even if the consumer
+					// stops at that event instead of draining the iterator.
+					reportStop(ctx, stopReason)
 					finish(nil)
 				}
 				return
 			}
 		}
 
-		// Stream completed normally.
+		// A stream only completed successfully if it reached its terminal event
+		// while the caller context was still live. Some providers can end a
+		// cleanly closed HTTP stream without delivering message_stop.
+		if !complete {
+			streamErr = errStreamIncomplete
+		}
+		if ctx.Err() != nil {
+			streamErr = ctx.Err()
+		}
+		if streamErr != nil {
+			finish(streamErr)
+			yield(llm.StreamEvent{}, streamErr)
+			return
+		}
 		reportStop(ctx, stopReason)
-		finish(streamErr)
+		finish(nil)
 	}
 }
 
