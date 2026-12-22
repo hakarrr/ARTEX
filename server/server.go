@@ -5051,7 +5051,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.m.pg.SetSettingsAtomic(r.Context(), notifications); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	out := s.settingsPayload()
@@ -5653,6 +5653,17 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+// writeInternalErr answers a failure the client cannot act on. The detail goes to
+// the log, where an operator can read it; the response says only that the request
+// failed, so a database message, a file path or an internal identifier never
+// reaches the browser. A failure the caller can act on is answered by a specific
+// case before this one (a typed error with a 400, 404 or 409), so reaching here
+// means the server could not do what was asked, not that the request was wrong.
+func writeInternalErr(w http.ResponseWriter, err error) {
+	log.Printf("[server] internal error: %v", err)
+	writeErr(w, http.StatusInternalServerError, "internal error")
 }
 
 func atoiDefault(s string, d int) int {

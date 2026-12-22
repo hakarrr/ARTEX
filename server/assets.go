@@ -154,7 +154,7 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, validationErr.Error())
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	out := map[string]any{
@@ -411,7 +411,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{

@@ -295,7 +295,7 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	}
 	deleted, err := pg.DeleteConversations(ids)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	deletedSet := make(map[int64]struct{}, len(deleted))

@@ -15,8 +15,6 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Proxy pool (#545): stored candidates for the global egress proxy. This layer
@@ -226,14 +224,11 @@ func rehashProxyPool(ctx context.Context, tx *sql.Tx, box *secretBox) error {
 // proxyPoolWriteErr maps a constraint violation to the error the caller
 // reports.
 func proxyPoolWriteErr(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		switch {
-		case pgErr.Code == "23505" && pgErr.ConstraintName == "proxy_pool_address_hash_key":
-			return ErrProxyPoolDuplicate
-		case pgErr.Code == "23514" && pgErr.ConstraintName == "proxy_pool_active_enabled":
-			return ErrProxyPoolActive
-		}
+	switch {
+	case pgConstraint(err, "23505", "proxy_pool_address_hash_key"):
+		return ErrProxyPoolDuplicate
+	case pgConstraint(err, "23514", "proxy_pool_active_enabled"):
+		return ErrProxyPoolActive
 	}
 	return err
 }

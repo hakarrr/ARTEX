@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -83,6 +84,55 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 	code, deleted := do(http.MethodDelete, fmt.Sprintf("/api/task-templates/%d", id), nil)
 	if code != http.StatusOK || int64(deleted["deleted"].(float64)) != id {
 		t.Fatalf("delete status=%d body=%v", code, deleted)
+	}
+}
+
+// A failure the client cannot act on answers with a generic message: the detail
+// goes to the log, so a database message, a path or an internal identifier never
+// reaches the browser.
+func TestWriteInternalErrDoesNotEchoTheError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeInternalErr(rec, errors.New(`insert or update on table "task_templates" violates foreign key constraint (SQLSTATE 23503)`))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := out["error"].(string)
+	if msg != "internal error" {
+		t.Fatalf("error = %q, want the generic message", msg)
+	}
+	if strings.Contains(msg, "SQLSTATE") || strings.Contains(msg, "task_templates") {
+		t.Fatalf("the internal detail reached the response: %q", msg)
+	}
+}
+
+// The missing-category error is answered with the same 400 POST /api/tasks gives
+// for the same mistake, and every other failure keeps its own answer.
+func TestWriteTaskTemplateErrMapsMissingCategory(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeTaskTemplateErr(rec, db.ErrTaskTemplateCategoryNotFound)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if msg, _ := out["error"].(string); msg != "task category not found or invalid" {
+		t.Fatalf("error = %q", msg)
+	}
+	rec = httptest.NewRecorder()
+	writeTaskTemplateErr(rec, db.ErrTaskTemplateNotFound)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("not-found status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+	rec = httptest.NewRecorder()
+	writeTaskTemplateErr(rec, errors.New("boom SQLSTATE 08006"))
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "SQLSTATE") {
+		t.Fatalf("a raw failure = %d %s", rec.Code, rec.Body)
 	}
 }
 

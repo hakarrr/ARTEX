@@ -54,6 +54,15 @@ type schemaExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
+// pgConstraint reports whether err is PostgreSQL's refusal of one named
+// constraint with the given SQLSTATE. Every table that turns a refusal into a
+// caller-facing error reads it here, so the shape of the check (and the fact that
+// the constraint name is part of it) does not drift between tables.
+func pgConstraint(err error, code, constraint string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == code && pgErr.ConstraintName == constraint
+}
+
 func isPostgresDeadlock(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "40P01"

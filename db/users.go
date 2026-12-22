@@ -8,8 +8,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Users, identity-provider links and sessions (migration 0029_users.sql).
@@ -125,13 +123,11 @@ func (d *DB) getUser(query string, args ...any) (*User, error) {
 }
 
 func userUniqueViolation(err error, constraint string) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == constraint
+	return pgConstraint(err, "23505", constraint)
 }
 
 func userCheckViolation(err error, constraint string) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == constraint
+	return pgConstraint(err, "23514", constraint)
 }
 
 // CreateUser inserts a user. The username is trimmed and must not be empty,

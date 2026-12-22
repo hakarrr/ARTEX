@@ -21,6 +21,12 @@ var (
 	ErrTaskTemplateInvalid      = errors.New("invalid task template")
 	ErrTaskTemplateNameConflict = errors.New("task template name already exists")
 	ErrTaskTemplateNotFound     = errors.New("task template not found")
+	// ErrTaskTemplateCategoryNotFound is the foreign-key refusal of a
+	// category_id that has no row: the category was deleted while a form that
+	// used it was still open, or the request named an id that never existed.
+	// Without it the caller sees a raw constraint violation, which is a 500 with
+	// a database message in the response.
+	ErrTaskTemplateCategoryNotFound = errors.New("task template category not found")
 )
 
 // TaskTemplate is a reusable task preset (description/goal + optional category
@@ -160,6 +166,13 @@ func taskTemplateUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
+// taskTemplateCategoryViolation reports whether err is the foreign-key refusal of
+// the template's category. Any other foreign key on the table, or another code on
+// this one, is a different problem and keeps its raw error.
+func taskTemplateCategoryViolation(err error) bool {
+	return pgConstraint(err, "23503", "task_templates_category_id_fkey")
+}
+
 // CreateTaskTemplate inserts one globally reusable preset.
 func (d *DB) CreateTaskTemplate(in TaskTemplateInput) (*TaskTemplate, error) {
 	in, nkey, err := normalizeTaskTemplateInput(in)
@@ -177,6 +190,9 @@ ON CONFLICT (nkey) DO NOTHING
 RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Goal, in.CategoryID, rulesJSON))
 	if err == sql.ErrNoRows {
 		return nil, ErrTaskTemplateNameConflict
+	}
+	if taskTemplateCategoryViolation(err) {
+		return nil, ErrTaskTemplateCategoryNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -258,6 +274,9 @@ RETURNING `+taskTemplateCols,
 	}
 	if taskTemplateUniqueViolation(err) {
 		return nil, ErrTaskTemplateNameConflict
+	}
+	if taskTemplateCategoryViolation(err) {
+		return nil, ErrTaskTemplateCategoryNotFound
 	}
 	if err != nil {
 		return nil, err

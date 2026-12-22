@@ -107,9 +107,11 @@ END;`); err != nil {
 	put(`{"notify_enabled":false,"notify_public_base_url":" https://example.com/// ",
 		"notify_digest_interval_min":15,"notify_summary_max_runes":0,"notify_assets_max_shown":0}`, http.StatusOK)
 	put(`{"notify_public_base_url":"https://other.example.com","notify_digest_interval_min":0}`, http.StatusBadRequest)
+	// The trigger refuses the write. The client is told the request failed, not
+	// what the database said: the detail belongs in the log.
 	body := put(`{"notify_enabled":true,"notify_summary_max_runes":42}`, http.StatusInternalServerError)
-	if !strings.Contains(body, "summary write failed") {
-		t.Fatalf("expected trigger error, got %s", body)
+	if strings.Contains(body, "summary write failed") {
+		t.Fatalf("the database error text reached the client: %s", body)
 	}
 
 	// Only the explicitly changed key should differ from the first request.

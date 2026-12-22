@@ -81,7 +81,7 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -100,7 +100,7 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	hosts, err := s.companyHosts(int64(atoiDefault(q.Get("company"), 0)))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	pq, err := parseTrafficPageQuery(q)
@@ -112,12 +112,12 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	pq.MatchNone = q.Get("company") != "" && len(hosts) == 0
 	doc, meta, err := tr.ExportHAR(pq, traffic.HARExportOptions{CreatorVersion: BuildVersion})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	payload, err := json.Marshal(doc)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

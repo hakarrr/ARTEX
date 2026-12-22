@@ -3,6 +3,8 @@ package db
 import (
 	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5/pgconn"
 	"strings"
 	"sync"
 	"testing"
@@ -133,5 +135,69 @@ func TestTaskTemplateDisjointPatchesCompose(t *testing.T) {
 	}
 	if got == nil || got.Description != description || got.Goal != goal {
 		t.Fatalf("disjoint patches lost an update: %+v", got)
+	}
+}
+
+// The shared constraint reader keeps the code and the constraint name together:
+// the same SQLSTATE on a different constraint is a different problem, and a
+// caller that answered both as one would hide a real fault behind a 4xx.
+func TestPGConstraintReadsCodeAndName(t *testing.T) {
+	refusal := &pgconn.PgError{Code: "23503", ConstraintName: "task_templates_category_id_fkey"}
+	if !pgConstraint(fmt.Errorf("insert: %w", refusal), "23503", "task_templates_category_id_fkey") {
+		t.Fatal("a wrapped refusal was not read")
+	}
+	if pgConstraint(refusal, "23503", "some_other_fkey") {
+		t.Fatal("another constraint name matched")
+	}
+	if pgConstraint(refusal, "23505", "task_templates_category_id_fkey") {
+		t.Fatal("another code matched")
+	}
+	if pgConstraint(errors.New("connection refused"), "23503", "task_templates_category_id_fkey") {
+		t.Fatal("an ordinary error matched")
+	}
+}
+
+// A category that is gone (deleted while the form was open) or never existed is
+// the caller's mistake: the db layer names it, so the handler answers 400 instead
+// of passing a raw foreign-key violation through as a 500.
+func TestTaskTemplateRejectsAMissingCategory(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	suffix := time.Now().UnixNano()
+	missing := int64(9000000000) + suffix%1000
+	if _, err := d.CreateTaskTemplate(TaskTemplateInput{
+		Name:        fmt.Sprintf("Missing category %d", suffix),
+		Description: "description",
+		Goal:        "goal",
+		CategoryID:  &missing,
+	}); !errors.Is(err, ErrTaskTemplateCategoryNotFound) {
+		t.Fatalf("create with a missing category = %v, want %v", err, ErrTaskTemplateCategoryNotFound)
+	}
+
+	created, err := d.CreateTaskTemplate(TaskTemplateInput{
+		Name:        fmt.Sprintf("No category %d", suffix),
+		Description: "description",
+		Goal:        "goal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, err := d.DeleteTaskTemplate(created.ID)
+		cleanupErr(t, "template", err)
+	})
+	if _, err := d.PatchTaskTemplate(created.ID, TaskTemplatePatch{SetCategoryID: true, CategoryID: &missing}); !errors.Is(err, ErrTaskTemplateCategoryNotFound) {
+		t.Fatalf("patch with a missing category = %v, want %v", err, ErrTaskTemplateCategoryNotFound)
+	}
+	got, err := d.GetTaskTemplate(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CategoryID != nil {
+		t.Fatalf("a refused patch stored category_id = %v", *got.CategoryID)
 	}
 }

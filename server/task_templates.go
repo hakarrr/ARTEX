@@ -89,8 +89,12 @@ func writeTaskTemplateErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, "template name already exists")
 	case errors.Is(err, db.ErrTaskTemplateNotFound):
 		writeErr(w, http.StatusNotFound, "task template not found")
+	case errors.Is(err, db.ErrTaskTemplateCategoryNotFound):
+		// The same answer POST /api/tasks gives for a category that is gone: a
+		// request naming a row that no longer exists is the caller's mistake.
+		writeErr(w, http.StatusBadRequest, "task category not found or invalid")
 	default:
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 	}
 }
 
@@ -101,7 +105,7 @@ func (s *Server) pgListTaskTemplates(w http.ResponseWriter, _ *http.Request) {
 	}
 	templates, err := pg.ListTaskTemplates()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"templates": templates})
@@ -198,7 +202,7 @@ func (s *Server) pgDeleteTaskTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	deleted, err := pg.DeleteTaskTemplate(id)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalErr(w, err)
 		return
 	}
 	if !deleted {
