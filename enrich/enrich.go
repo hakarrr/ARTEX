@@ -387,6 +387,11 @@ func (e *Engine) enqueue(j job) {
 	if e == nil || id0(j.id) || j.arg == "" {
 		return
 	}
+	if e.stopped() {
+		// A closed engine has no worker left to run it: accepting the job would
+		// only hold it in the queue as work the caller believes was handed off.
+		return
+	}
 	if j.taskID == 0 {
 		j.taskID = taskIDFromContext(j.ctx)
 	}
@@ -422,6 +427,9 @@ func (e *Engine) worker() {
 		case <-e.closed:
 			return
 		case j := <-e.jobs:
+			if e.stopped() {
+				return
+			}
 			if e.onCooldown(j) {
 				continue
 			}
@@ -429,31 +437,73 @@ func (e *Engine) worker() {
 			case jobDNS:
 				if err := e.lookupAllowed(j.ctx, j.arg); err != nil {
 					slog.Info("[enrich] DNS lookup refused", "host", j.arg, "err", err)
+					// The gate refused the lookup before any query left the
+					// panel: nothing ran, so the next request is admitted.
+					e.releaseCooldown(j)
 				} else {
 					e.doDNSContext(j.ctx, j.arg)
 				}
 			case jobHTTP:
-				e.doHTTP(j.ctx, j.arg)
+				if !e.doHTTP(j.ctx, j.arg) {
+					e.releaseCooldown(j)
+				}
 			}
 		}
 	}
 }
 
-// onCooldown returns true (skip) if this (kind,id[,task]) ran within the
-// cooldown window. The writing task scopes the key so a new owner's fresh
-// enrichment request is not dropped by the previous owner's attempt.
-func (e *Engine) onCooldown(j job) bool {
+// cooldownKey identifies one asset's enrichment. The writing task scopes the
+// key so a new owner's fresh enrichment request is not dropped by the previous
+// owner's attempt.
+func cooldownKey(j job) string {
 	key := string(rune(j.kind)) + ":" + itoa(j.id)
 	if j.taskID > 0 {
 		key += ":" + itoa(j.taskID)
 	}
-	if v, ok := e.cool.Load(key); ok {
+	return key
+}
+
+// onCooldown claims the cooldown slot for j and returns true (skip) if this
+// (kind,id[,task]) is already inside the window. The claim is one atomic step:
+// two workers that dequeue the same asset cannot both run it.
+func (e *Engine) onCooldown(j job) bool {
+	key := cooldownKey(j)
+	for {
+		v, ok := e.cool.Load(key)
+		if !ok {
+			if _, loaded := e.cool.LoadOrStore(key, time.Now()); !loaded {
+				return false
+			}
+			continue // another worker claimed the slot first
+		}
 		if t, ok := v.(time.Time); ok && time.Since(t) < cooldown {
 			return true
 		}
+		if e.cool.CompareAndSwap(key, v, time.Now()) {
+			return false // an expired slot: this job takes it
+		}
 	}
-	e.cool.Store(key, time.Now())
-	return false
+}
+
+// releaseCooldown gives the slot back for a job that never ran. The target gate
+// and the sandbox policy refuse a job before it does any work, and their answer
+// is exactly what an approval or a widened scope changes: the retry they ask for
+// must not be dropped by the previous attempt's window. A job that did run and
+// failed keeps its slot, so a dead target is not re-probed on every request.
+func (e *Engine) releaseCooldown(j job) { e.cool.Delete(cooldownKey(j)) }
+
+// stopped reports whether Close has been called. The engine accepts no new work
+// after it: there is no worker left to run a queued job.
+func (e *Engine) stopped() bool {
+	if e == nil || e.closed == nil {
+		return false
+	}
+	select {
+	case <-e.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
@@ -541,14 +591,17 @@ func (e *Engine) doDNSContext(ctx context.Context, host string) {
 
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
-func (e *Engine) doHTTP(ctx context.Context, rawURL string) {
+// doHTTP probes one site. It reports whether the probe reached the network: a
+// probe refused by the sandbox policy or by the target gate is not a probe, and
+// the caller releases the cooldown slot it took for it.
+func (e *Engine) doHTTP(ctx context.Context, rawURL string) bool {
 	host := hostOf(rawURL)
 	if host == "" {
-		return
+		return false
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
-		return
+		return false
 	}
 	intercept.ApplyAssessmentUserAgent(req)
 	client := e.client
@@ -556,14 +609,20 @@ func (e *Engine) doHTTP(ctx context.Context, rawURL string) {
 		if policy := e.sandboxPolicy(ctx); policy != nil {
 			if err := policy.CheckURL(ctx, rawURL); err != nil {
 				slog.Warn("[enrich] HTTP probe blocked by sandbox egress policy", "url", rawURL, "err", err)
-				return
+				return false
 			}
 			client = sandboxClient(policy)
 		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return
+		if _, refused := intercept.IsTargetBlocked(err); refused {
+			// The target gate stopped the connection before it was opened; its
+			// message asks for the same call again once the target is approved.
+			slog.Info("[enrich] HTTP probe refused by the target gate", "url", rawURL, "err", err)
+			return false
+		}
+		return true // attempted: the connection was opened or the failure was the target's
 	}
 	defer resp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody))
@@ -579,6 +638,7 @@ func (e *Engine) doHTTP(ctx context.Context, rawURL string) {
 		ObservationOnly: true,
 		OriginCompanyID: originCompanyFromContext(ctx),
 	})
+	return true
 }
 
 // probedLength returns the size of a probed body: the declared length when there
