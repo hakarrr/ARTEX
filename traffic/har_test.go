@@ -2,9 +2,11 @@ package traffic
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -896,6 +898,68 @@ func TestRedactURLUserinfoUnparseablePassword(t *testing.T) {
 	for _, tc := range cases {
 		if got := redactURLUserinfo(tc.in); got != tc.want {
 			t.Fatalf("redactURLUserinfo(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// A body exported from a live capture is the bytes that crossed the wire, so a
+// compressed response arrives in the HAR still compressed. The recorder indexes
+// the decoded text (writeViews); an import that indexed the stored bytes instead
+// would store an exchange its own body search cannot find.
+func TestHARImportIndexesADecodedCompressedBody(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	const needle = "root:x:0:0:root:/root:/bin/bash"
+	page := "<html><body><pre>" + needle + "</pre></body></html>"
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	if _, err := zw.Write([]byte(page)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wire := compressed.Bytes()
+
+	entry := func(id, url, encoding string, body []byte, contentEncoding string) string {
+		headers := `[{"name":"Content-Type","value":"text/html"}]`
+		if contentEncoding != "" {
+			headers = `[{"name":"Content-Type","value":"text/html"},{"name":"Content-Encoding","value":"` + contentEncoding + `"}]`
+		}
+		return fmt.Sprintf(`{"startedDateTime":"2026-12-22T10:00:00.000Z","time":10,
+"request":{"method":"GET","url":%q,"httpVersion":"HTTP/1.1","headers":[{"name":"Accept-Encoding","value":"gzip"}],"queryString":[],"cookies":[],"headersSize":-1,"bodySize":0},
+"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":%s,"cookies":[],
+"content":{"size":%d,"mimeType":"text/html","text":%q,"encoding":"base64"},"redirectURL":"","headersSize":-1,"bodySize":%d},
+"cache":{},"timings":{"send":0,"wait":1,"receive":1}}`, url, headers, len(body), base64.StdEncoding.EncodeToString(body), len(body))
+	}
+	raw := `{"log":{"version":"1.2","creator":{"name":"t","version":"1"},"entries":[` +
+		entry("", "https://target.example/passwd", "gzip", wire, "gzip") + `,` +
+		entry("", "https://target.example/plain", "identity", []byte(page), "") +
+		`]}}`
+
+	res, err := tr.ImportHAR([]byte(raw), HARImportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Imported != 2 {
+		t.Fatalf("imported = %d, want 2 (%v)", res.Imported, res.Errors)
+	}
+	found, err := tr.queryForTasks("target.example", "", needle, 0, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 2 {
+		t.Fatalf("body search found %d exchanges, want the compressed and the plain one", len(found))
+	}
+	// The stored body is still the bytes that crossed the wire: the import decoded
+	// for the index, it did not rewrite what it stored.
+	for _, row := range found {
+		if row.URL == "https://target.example/passwd" && row.RespLen != len(wire) {
+			t.Fatalf("stored response length = %d, want the compressed %d", row.RespLen, len(wire))
 		}
 	}
 }

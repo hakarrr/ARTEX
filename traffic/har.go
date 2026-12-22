@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -297,6 +298,8 @@ type parsedHARExchange struct {
 	status      int
 	reqCT       string
 	respCT      string
+	reqHdr      http.Header
+	respHdr     http.Header
 	reqHead     string
 	reqBody     []byte
 	respHead    string
@@ -413,6 +416,8 @@ func parseHAREntry(entry HAREntry) (parsedHARExchange, error) {
 		status:      entry.Response.Status,
 		reqCT:       reqCT,
 		respCT:      respCT,
+		reqHdr:      harHeadersToHTTP(entry.Request.Headers),
+		respHdr:     harHeadersToHTTP(entry.Response.Headers),
 		reqHead:     reqHead,
 		reqBody:     reqBody,
 		respHead:    respHead,
@@ -629,6 +634,15 @@ func sanitizeHARProto(v string) string {
 // through the same spill/blob_refs/FTS path as the recorder and ImportArchive.
 // It never writes to exchange_rewrites.
 func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
+	// A body exported from a live capture is the bytes that crossed the wire, so a
+	// compressed one is still compressed here. The recorder indexes the decoded
+	// text (writeViews); an import that indexed the stored bytes instead would
+	// store an exchange its own body search cannot find. Decoding is CPU work on
+	// up to maxIndexBody bytes, so it runs before the write lock as the recorder
+	// does.
+	reqIdx, reqDecoded := indexBody(ex.reqHdr, ex.reqBody)
+	respIdx, respDecoded := indexBody(ex.respHdr, ex.respBody)
+
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
@@ -641,6 +655,12 @@ func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
 
 	reqB := t.spill(ex.reqBody, ex.reqCT)
 	respB := t.spill(ex.respBody, ex.respCT)
+	if reqDecoded {
+		reqB.index = reqIdx
+	}
+	if respDecoded {
+		respB.index = respIdx
+	}
 
 	tx, err := t.db.Begin()
 	if err != nil {

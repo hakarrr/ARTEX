@@ -51,6 +51,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- **A HAR import indexes a compressed body as the text it decodes to.** A response captured with gzip, deflate or br is exported as the bytes that crossed the wire, so the imported entry kept a compressed body and the recorder's full-text index, which is built from the decoded text, found nothing: an exchange could be searched before the export and not after the import. The import now decodes the body the same way the recorder does before it indexes it, for the request and the response, while the stored body stays the bytes that were captured. A stacked or unsupported encoding is left as it is, which is what the recorder does too.
+
 - **The stagnation detector stops the worker that loops, and only that one.** Repeats on an endpoint were counted for the whole task and the warning blocked the next tool call of every running worker. A worker on another lead was stopped for the loop of its neighbour, and a new intent could be stopped at its first request because earlier intents had used up the count. The repeats are now counted per intent for requests sent from Bash, `RawHTTP` and `RaceHTTP`, the warning goes to that intent, and an intent starts with a clean count each time it runs. The tiers (25, 75, 150) do not change. Requests that cannot be tied to an intent, such as those of a browser, are still counted for the task and warn all its workers; their count starts again with an intent that runs alone. Target health warnings still reach every worker of the task.
 - **A stagnation warning no longer blocks file tools.** `Read`, `Write`, `Edit`, `MultiEdit`, `LS`, `Glob` and `Grep` send no request; the warning waits for the next call that can.
 
