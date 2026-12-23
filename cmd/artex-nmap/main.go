@@ -54,7 +54,7 @@ var (
 	servicesPath = "/usr/share/nmap/nmap-services"
 )
 
-const supportedHelp = "Supported: -sT -Pn -n -6 -p <ports> -oN <file> -oX <file> --open --reason -v -d -T<0-5> --max-rate <n> --max-retries <n> --unprivileged, and IP address or host name targets."
+const supportedHelp = "Supported: -sT -Pn -n -6 -p <ports> -oN <file> -oX <file> --open --reason -v -d -T<0-5> --max-rate <n> --unprivileged, and IP address or host name targets."
 
 const bypassNote = "Do not run /usr/bin/nmap instead: the worker has no direct route, so its filtered or net-unreach results are inconclusive, not evidence."
 
@@ -121,9 +121,11 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	if opts.xmlPath != "-" {
 		_, _ = io.WriteString(stdout, normal)
 	}
+	writeFailed := false
 	if opts.normalPath != "" && opts.normalPath != "-" {
 		if err := os.WriteFile(opts.normalPath, []byte(normal), 0o644); err != nil {
 			fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): write %s: %v\n", opts.normalPath, err)
+			writeFailed = true
 		}
 	}
 	if opts.xmlPath != "" {
@@ -132,12 +134,19 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 			_, _ = stdout.Write(raw)
 		} else if err := os.WriteFile(opts.xmlPath, raw, 0o644); err != nil {
 			fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): write %s: %v\n", opts.xmlPath, err)
+			writeFailed = true
 		}
 	}
 	if !reachedProxy {
 		if opts.xmlPath == "-" {
 			fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): the task proxy %s was not reached; the result is INCONCLUSIVE.\n", proxy)
 		}
+		return 1
+	}
+	if writeFailed {
+		// The scan ran, but an output the caller asked for is missing: exit 0 would
+		// read as a complete result with the file present.
+		fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): the scan ran, but an output file could not be written.\n")
 		return 1
 	}
 	return 0
@@ -185,13 +194,12 @@ func parseArgs(args []string, top []int) (*options, error) {
 			name == "--unprivileged" || name == "-6" || strings.Trim(name, "-v") == "" || strings.Trim(name, "-d") == "":
 			o.openOnly = o.openOnly || name == "--open"
 		case name == "--max-retries":
-			v, err := value(&i, name, attached)
-			if err != nil {
-				return nil, err
-			}
-			if n, err := strconv.Atoi(v); err != nil || n < 0 {
-				return nil, fmt.Errorf("invalid --max-retries %q", v)
-			}
+			// The scan opens one connection per target and port and reports the
+			// proxy's reply as the evidence. A retry would re-ask the same gate and
+			// could turn an inconclusive answer into a different one, so the scan
+			// does not retry; accepting the flag would tell the operator a knob
+			// took effect that does not exist.
+			return nil, fmt.Errorf("--max-retries is not supported: the task-proxy scan opens one connection per target and port and does not retry. %s", bypassNote)
 		case name == "--max-rate":
 			v, err := value(&i, name, attached)
 			if err != nil {
