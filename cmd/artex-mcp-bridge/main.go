@@ -150,6 +150,12 @@ func bridgeHandler(name string, descriptors []sandbox.MCPTool, lookup map[string
 		case gate <- struct{}{}:
 			defer func() { <-gate }()
 		case <-callCtx.Done():
+			// Another call held the gate past this call's deadline. Answer in the
+			// response shape the caller parses: an empty 200 body reads as a broken
+			// bridge rather than a call that ran out of time behind another one.
+			b, _ := json.Marshal(sandbox.MCPResponse{Error: "MCP deadline expired while another call was in flight; this call was not run"})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
 			return
 		}
 		var out sandbox.MCPResponse

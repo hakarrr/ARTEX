@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/artex/sandbox"
@@ -78,5 +79,43 @@ func TestBridgeRequestsAndSessionReset(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/rpc", strings.NewReader(`{"server":"server","method":"list","timeout_ms":20}`)))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "fixture") {
 		t.Fatal("tool listing failed")
+	}
+}
+
+// A call that runs out of time while another call holds the bridge must still
+// get an answer. An empty body with status 200 is what a caller sees when the
+// bridge is broken, so the caller cannot tell the two apart.
+func TestWaitingCallTimesOutWithAResponse(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	blocking := fixtureTool{call: func(context.Context) (actool.Result, error) {
+		once.Do(func() { close(started) })
+		<-release
+		return actool.Text("ok"), nil
+	}}
+	h := bridgeHandler("server", nil, map[string]actool.CoreTool{"fixture": blocking}, nil)
+
+	inFlight := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/rpc", strings.NewReader(`{"server":"server","method":"call","name":"fixture","input":{},"timeout_ms":5000}`)))
+		inFlight <- w.Code
+	}()
+	<-started
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/rpc", strings.NewReader(`{"server":"server","method":"call","name":"fixture","input":{},"timeout_ms":20}`)))
+	close(release)
+	if code := <-inFlight; code != 200 {
+		t.Fatalf("in-flight call finished with status %d", code)
+	}
+
+	var out sandbox.MCPResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out.Error == "" {
+		t.Fatalf("a call that timed out behind the in-flight call got status %d and body %q; it needs the same response shape as every other outcome", w.Code, w.Body.String())
+	}
+	if out.Reset {
+		t.Fatal("a call that never ran must not reset the session")
 	}
 }
