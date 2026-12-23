@@ -166,9 +166,9 @@ func run() int {
 	case <-timer.C:
 		terminateGroup(pgid, waitCh, 5*time.Second)
 		return 124
-	case <-sigCh:
+	case sig := <-sigCh:
 		terminateGroup(pgid, waitCh, 5*time.Second)
-		return 143
+		return signalExitCode(sig)
 	}
 }
 
@@ -720,13 +720,33 @@ func unenforceablePolicy(mode string, err error) string {
 	return fmt.Sprintf("artex-exec-wrap: WARNING: %s (%v); the command runs without filesystem confinement. Set ARTEX_LANDLOCK=required to fail closed instead.", landlock.DegradedNotice, err)
 }
 
+// signalExitCode is the shell's status for a command the wrapper had to stop
+// because it received sig: 128+signal, so an interrupt is 130 and a terminate is
+// 143, exactly as a shell reports them.
+func signalExitCode(sig os.Signal) int {
+	if s, ok := sig.(syscall.Signal); ok && s > 0 && int(s) < 128 {
+		return 128 + int(s)
+	}
+	return 143
+}
+
 func exitCodeFrom(err error) int {
 	if err == nil {
 		return 0
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
-		return ee.ExitCode()
+		if code := ee.ExitCode(); code >= 0 {
+			return code
+		}
+		// A command killed by a signal has no exit code of its own. Report the
+		// status a shell reports for it (128+signal: 137 for SIGKILL, 139 for
+		// SIGSEGV) instead of a negative code, which os.Exit would truncate to
+		// 255 and every caller would read as an ordinary failure.
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return 1
 	}
 	return 1
 }
