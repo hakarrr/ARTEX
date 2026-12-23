@@ -112,6 +112,15 @@ func (d *failLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 		// threshold nor clears an existing count.
 		return nil
 	}
+	normOut := strings.TrimSpace(untrustedFenceRe.ReplaceAllString(output, ""))
+	if isError && strings.HasPrefix(normOut, platformControlBanner) {
+		// A platform control refusal (an asset rule block, an unapproved
+		// target, an unavailable target gate, an approval pending) never
+		// reached the target: the call did not run, so it is not a tool
+		// failure. The refusal asks for the same call again once the target is
+		// approved, which the failure loop would pause the run for doing.
+		return nil
+	}
 	if !isError {
 		// Progress on the same call: drop its failure counts so an
 		// intermittent failure cannot accumulate across a long run.
@@ -123,7 +132,7 @@ func (d *failLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 		}
 		return nil
 	}
-	h := sha256.Sum256([]byte(strings.TrimSpace(untrustedFenceRe.ReplaceAllString(output, ""))))
+	h := sha256.Sum256([]byte(normOut))
 	key := call.tool + "\x00" + call.input + "\x00" + hex.EncodeToString(h[:])
 	d.fails[key]++
 	if d.fails[key] >= failLoopRepeatThreshold() {
