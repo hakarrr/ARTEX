@@ -161,6 +161,26 @@ func run() int {
 		)
 		return 1
 	}
+	// A flag that only modifies a standalone mode is a usage error on its own.
+	// Ignored, it would fall through to a full server start: an operator who left
+	// out -rotate-secrets would get a backend instead of a rotation, and one who
+	// left out -export-egress-guard-scope would get a backend instead of the
+	// allowlist the egress-guard script is waiting for.
+	for _, m := range []struct {
+		flag string
+		mode string
+		set  bool
+		with bool
+	}{
+		{"rotate-old-secret-file", "-rotate-secrets", flagWasSet("rotate-old-secret-file"), *rotateSecrets},
+		{"rotate-new-secret-file", "-rotate-secrets", flagWasSet("rotate-new-secret-file"), *rotateSecrets},
+		{"export-egress-guard-tasks", "-export-egress-guard-scope", flagWasSet("export-egress-guard-tasks"), *exportEgressGuardScope},
+	} {
+		if m.set && !m.with {
+			slog.Error("[cli] flag only applies to a mode that was not requested", "flag", "-"+m.flag, "mode", m.mode)
+			return 2
+		}
+	}
 
 	if vedasMode {
 		if !flagWasSet("vedas-catalog-root") {
