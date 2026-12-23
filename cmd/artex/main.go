@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -495,6 +496,14 @@ func runRotateSecrets(oldPath, newPath string) int {
 	if err != nil {
 		slog.Error("[rotate-secrets] invalid new secret key", "err", err)
 		return 1
+	}
+	// A rotation to the key already in use re-encrypts every stored secret under
+	// the same key and then invalidates every active session: nothing is gained
+	// and every operator is logged out. Refuse it rather than report a completed
+	// rotation that rotated nothing.
+	if subtle.ConstantTimeCompare(oldKey, newKey) == 1 {
+		slog.Error("[rotate-secrets] the new secret key is the key already in use; nothing would be rotated and every active session would still be invalidated")
+		return 2
 	}
 	dsn, _, err := config.PostgresDSN()
 	if err != nil {
