@@ -79,6 +79,10 @@ type options struct {
 	openOnly   bool
 	inFlight   int
 	maxRate    float64
+	// retries is the value a caller passed to --max-retries. The scan does not
+	// retry, so the value is recorded only to warn that it had no effect.
+	retries    int
+	retriesSet bool
 }
 
 type result struct {
@@ -103,6 +107,9 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	if err != nil {
 		fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): %v\nNothing was scanned.\n", err)
 		return 1
+	}
+	if opts.retriesSet {
+		fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): --max-retries %d has no effect: this scan opens one connection per target and port and reports the proxy's reply as the evidence, and a retry would only re-ask the same gate.\n", opts.retries)
 	}
 	proxy, err := proxyAddr(getenv)
 	if err != nil {
@@ -194,12 +201,18 @@ func parseArgs(args []string, top []int) (*options, error) {
 			name == "--unprivileged" || name == "-6" || strings.Trim(name, "-v") == "" || strings.Trim(name, "-d") == "":
 			o.openOnly = o.openOnly || name == "--open"
 		case name == "--max-retries":
-			// The scan opens one connection per target and port and reports the
-			// proxy's reply as the evidence. A retry would re-ask the same gate and
-			// could turn an inconclusive answer into a different one, so the scan
-			// does not retry; accepting the flag would tell the operator a knob
-			// took effect that does not exist.
-			return nil, fmt.Errorf("--max-retries is not supported: the task-proxy scan opens one connection per target and port and does not retry. %s", bypassNote)
+			// Accepted, and warned about below: a script that passes it keeps
+			// working, but the operator is told the scan opens one connection per
+			// target and port and does not retry.
+			v, err := value(&i, name, attached)
+			if err != nil {
+				return nil, err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid --max-retries %q", v)
+			}
+			o.retries, o.retriesSet = n, true
 		case name == "--max-rate":
 			v, err := value(&i, name, attached)
 			if err != nil {
