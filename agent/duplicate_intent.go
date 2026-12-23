@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -64,6 +65,13 @@ func intentPayloadSummary(n *db.Node) string {
 	return s
 }
 
+// directionWording is a direction's summary with case and spacing normalized
+// but its digits kept. Two summaries with equal fingerprints that differ here
+// name different numbers, i.e. different targets.
+func directionWording(summary string) string {
+	return strings.Join(strings.Fields(strings.ToLower(summary)), " ")
+}
+
 func sharesAny(a, b []int64) bool {
 	set := make(map[int64]struct{}, len(a))
 	for _, v := range a {
@@ -108,6 +116,15 @@ func findDuplicateIntent(summary string, assets, parents []int64, existing []*db
 			return n
 		}
 		if len(assets) == 0 && len(otherAssets) == 0 {
+			// The fingerprint collapses digits, so it cannot tell two hosts apart
+			// on its own. With nothing bound on either side (a target that is not
+			// in the graph yet has no id to bind), the summaries are the only
+			// target signal: when they differ in the numbers they name, they name
+			// different targets, and refusing one would send its work to the other
+			// host's worker.
+			if directionWording(summary) != directionWording(other) {
+				continue
+			}
 			return n
 		}
 	}
